@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "VaultProfile": {
+      "title": "VaultProfile",
+      "description": "User E2EE vault metadata and salt for cross-device encrypted synchronization.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this vault."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name for UI headers."
+        },
+        "vaultSalt": {
+          "type": "string",
+          "description": "Base64-encoded 16-byte salt used for PBKDF2 E2EE key derivation."
+        },
+        "keyCheckToken": {
+          "type": "string",
+          "description": "AES-256-GCM encrypted verification token to validate passphrase across devices."
+        },
+        "encryptionVersion": {
+          "type": "integer",
+          "description": "Version number of the E2EE payload scheme."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "vaultSalt",
+        "keyCheckToken",
+        "encryptionVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedFolder": {
+      "title": "EncryptedFolder",
+      "description": "User-created folder/label with E2EE encrypted name.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "encryptedName": {
+          "type": "string",
+          "description": "Base64 AES-256-GCM ciphertext of the folder name."
+        },
+        "iv": {
+          "type": "string",
+          "description": "Base64 12-byte GCM initialization vector."
+        },
+        "colorIndex": {
+          "type": "integer",
+          "description": "Color swatch index (0-12)."
+        },
+        "sortOrder": {
+          "type": "integer",
+          "description": "Display ordering index."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "encryptedName",
+        "iv",
+        "colorIndex",
+        "sortOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedNote": {
+      "title": "EncryptedNote",
+      "description": "End-to-end encrypted note entry supporting unlimited text, checklist, audio transcript, image OCR, and sketch canvas metadata.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "description": "Base64 AES-256-GCM ciphertext of full note JSON (title, body, checklist, summary, transcript, translation, ocrText, thumbnails)."
+        },
+        "iv": {
+          "type": "string",
+          "description": "Base64 12-byte GCM initialization vector."
+        },
+        "encryptionVersion": {
+          "type": "integer",
+          "description": "Version number of the E2EE payload scheme."
+        },
+        "noteType": {
+          "type": "string",
+          "enum": ["TEXT", "CHECKLIST", "AUDIO", "IMAGE", "CANVAS"],
+          "description": "Primary note category."
+        },
+        "folderId": {
+          "type": "string",
+          "description": "Assigned folder document ID, or empty string if uncategorized."
+        },
+        "colorIndex": {
+          "type": "integer",
+          "description": "Card color palette index (0-12)."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the note is pinned to the top."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "Whether the note is in the archive."
+        },
+        "trashed": {
+          "type": "boolean",
+          "description": "Whether the note is in the trash."
+        },
+        "hasAudio": {
+          "type": "boolean",
+          "description": "Whether the note has audio transcription or voice recording."
+        },
+        "hasImage": {
+          "type": "boolean",
+          "description": "Whether the note includes an image or scanned document."
+        },
+        "hasCanvas": {
+          "type": "boolean",
+          "description": "Whether the note includes a sketch or diagram drawing."
+        },
+        "reminderAtMillis": {
+          "type": "integer",
+          "description": "Optional reminder epoch milliseconds (0 if none)."
+        },
+        "charCount": {
+          "type": "integer",
+          "description": "Plaintext character count for UI stats."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "encryptedPayload",
+        "iv",
+        "encryptionVersion",
+        "noteType",
+        "folderId",
+        "colorIndex",
+        "pinned",
+        "archived",
+        "trashed",
+        "hasAudio",
+        "hasImage",
+        "hasCanvas",
+        "reminderAtMillis",
+        "charCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/VaultProfile"
+      },
+      "description": "Per-user E2EE vault metadata document."
+    },
+    "/users/{userId}/folders/{folderId}": {
+      "schema": {
+        "$ref": "#/entities/EncryptedFolder"
+      },
+      "description": "Per-user encrypted folders for organizing notes."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": {
+        "$ref": "#/entities/EncryptedNote"
+      },
+      "description": "Per-user end-to-end encrypted notes synced in real time."
+    }
+  }
+}

@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">NotaVault</string>
+    <string name="search_placeholder">Telusuri NotaVault</string>
+    <string name="drawer_notes">Catatan</string>
+    <string name="drawer_reminders">Pengingat</string>
+    <string name="drawer_folders">Folder</string>
+    <string name="drawer_new_folder">Buat folder baru</string>
+    <string name="drawer_archive">Arsip</string>
+    <string name="drawer_trash">Sampah</string>
+    <string name="drawer_recovery_export">Pemulihan &amp; Ekspor</string>
+    <string name="drawer_settings">Setelan</string>
+    <string name="fab_image">Gambar</string>
+    <string name="fab_canvas">Kanvas</string>
+    <string name="fab_audio">Audio</string>
+    <string name="fab_checklist">Daftar</string>
+    <string name="fab_text">Teks</string>
+    <string name="sign_in_google">Masuk dengan Google</string>
+    <string name="continue_offline_mode">Gunakan Mode Offline (Semua Perangkat)</string>
+    <string name="gemini_reader_title">Pembaca Gemini AI</string>
+    <string name="ai_offline_badge">AI Offline Aktif</string>
+    <string name="ai_hybrid_badge">AI Hibrida Gemini + Offline</string>
+    <string name="auth_subtitle">Catatan pintar bergaya Keep dengan enkripsi End-to-End AES-256, Pembaca Gemini AI, AI Offline di semua perangkat, dan penyimpanan .txt eksternal.</string>
+    <string name="e2ee_badge_label">Enkripsi E2E Aktif</string>
+    <string name="unlimited_chars_label">Tanpa batas karakter</string>
+</resources>

@@ -1,0 +1,182 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidVaultProfile(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.vaultSalt is string && data.vaultSalt.size() >= 8 && data.vaultSalt.size() <= 128 &&
+             data.keyCheckToken is string && data.keyCheckToken.size() >= 16 && data.keyCheckToken.size() <= 512 &&
+             data.encryptionVersion is int && data.encryptionVersion >= 1 && data.encryptionVersion <= 10 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidFolder(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.encryptedName is string && data.encryptedName.size() >= 1 && data.encryptedName.size() <= 2000 &&
+             data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64 &&
+             data.colorIndex is int && data.colorIndex >= 0 && data.colorIndex <= 12 &&
+             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidNote(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.encryptedPayload is string && data.encryptedPayload.size() >= 1 && data.encryptedPayload.size() <= 900000 &&
+             data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64 &&
+             data.encryptionVersion is int && data.encryptionVersion >= 1 && data.encryptionVersion <= 10 &&
+             data.noteType is string && data.noteType in ['TEXT', 'CHECKLIST', 'AUDIO', 'IMAGE', 'CANVAS'] &&
+             data.folderId is string && data.folderId.size() <= 128 &&
+             data.colorIndex is int && data.colorIndex >= 0 && data.colorIndex <= 12 &&
+             data.pinned is bool &&
+             data.archived is bool &&
+             data.trashed is bool &&
+             data.hasAudio is bool &&
+             data.hasImage is bool &&
+             data.hasCanvas is bool &&
+             data.reminderAtMillis is int && data.reminderAtMillis >= 0 && data.reminderAtMillis <= 9999999999999 &&
+             data.charCount is int && data.charCount >= 0 && data.charCount <= 50000000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // --- USER VAULT PROFILE ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'vaultSalt', 'keyCheckToken',
+                         'encryptionVersion', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'vaultSalt', 'keyCheckToken',
+                         'encryptionVersion', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVaultProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidVaultProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt && (
+                         // Action: Rotate encryption key / passphrase metadata
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'displayName', 'vaultSalt', 'keyCheckToken', 'encryptionVersion', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // --- ENCRYPTED FOLDERS SUBCOLLECTION ---
+      match /folders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(folderId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'encryptedName', 'iv', 'colorIndex',
+                           'sortOrder', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'encryptedName', 'iv', 'colorIndex',
+                           'sortOrder', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidFolder(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(folderId) &&
+                         isValidFolder(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action: Rename, recolor, or reorder folder
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'encryptedName', 'iv', 'colorIndex', 'sortOrder', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      // --- ENCRYPTED NOTES SUBCOLLECTION ---
+      match /notes/{noteId} {
+        allow get: if isOwner(userId) && isValidId(noteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'encryptedPayload', 'iv', 'encryptionVersion',
+                           'noteType', 'folderId', 'colorIndex', 'pinned', 'archived',
+                           'trashed', 'hasAudio', 'hasImage', 'hasCanvas',
+                           'reminderAtMillis', 'charCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'encryptedPayload', 'iv', 'encryptionVersion',
+                           'noteType', 'folderId', 'colorIndex', 'pinned', 'archived',
+                           'trashed', 'hasAudio', 'hasImage', 'hasCanvas',
+                           'reminderAtMillis', 'charCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidNote(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         isValidNote(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt && (
+                           // Action 1: Edit encrypted note content & metadata
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'encryptedPayload', 'iv', 'encryptionVersion', 'noteType',
+                             'folderId', 'colorIndex', 'pinned', 'archived', 'trashed',
+                             'hasAudio', 'hasImage', 'hasCanvas', 'reminderAtMillis',
+                             'charCount', 'updatedAt'
+                           ]) ||
+                           // Action 2: Quick state toggle (pin, archive, trash, folder, color, reminder)
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'folderId', 'colorIndex', 'pinned', 'archived', 'trashed',
+                             'reminderAtMillis', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+    }
+  }
+}
