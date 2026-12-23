@@ -1,5 +1,5 @@
 {
-  "name": "NotaVault",
+  "name": "CatatanAI",
   "description": "Aplikasi catatan terenkripsi end-to-end bergaya Keep dengan sinkronisasi cloud real-time, penyimpanan eksternal .txt, database lokal terenkripsi, kanvas sketsa, ekspor PDF/CSV/DOCX/TXT, serta AI transkripsi audio, terjemahan, ringkasan otomatis, dan pencarian dokumen scan.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

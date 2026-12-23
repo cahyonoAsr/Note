@@ -233,7 +233,7 @@ fun AuthScreen(
             // Emblem
             Image(
                 painter = painterResource(id = R.drawable.ic_notavault_custom_icon),
-                contentDescription = "Ikon NotaVault",
+                contentDescription = "Ikon CatatanAI",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.size(86.dp)
             )

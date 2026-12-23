@@ -13,6 +13,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -144,14 +145,16 @@ object SharedMediaStorageHelper {
         mimeType: String
     ) {
         if (sourceBytes == null || sourceBytes.isEmpty()) return
-        val relativeDir = "Documents/NotaVault/$subFolder/"
+        val safeSubFolder = subFolder.replace(Regex("[^a-zA-Z0-9_\\-]"), "").ifBlank { "Media" }
+        val safeFileName = File(fileName).name.replace(Regex("[^a-zA-Z0-9._\\-]"), "_").take(96).ifBlank { "media_${System.currentTimeMillis()}" }
+        val relativeDir = "Documents/NotaVault/$safeSubFolder/"
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
                 val collection = MediaStore.Files.getContentUri("external")
                 val selection =
                     "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
-                val selectionArgs = arrayOf(fileName, relativeDir)
+                val selectionArgs = arrayOf(safeFileName, relativeDir)
                 var uri = resolver.query(
                     collection,
                     arrayOf(MediaStore.MediaColumns._ID),
@@ -164,7 +167,7 @@ object SharedMediaStorageHelper {
                 }
                 if (uri == null) {
                     val values = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeFileName)
                         put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                         put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
                     }
@@ -179,18 +182,24 @@ object SharedMediaStorageHelper {
             } else {
                 val dir = File(
                     context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS),
-                    "NotaVault/$subFolder"
+                    "NotaVault/$safeSubFolder"
                 ).apply { mkdirs() }
-                File(dir, fileName).writeBytes(sourceBytes)
+                val target = File(dir, safeFileName)
+                if (target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
+                    target.writeBytes(sourceBytes)
+                }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "MediaStore mirror failed for $fileName; saving app-external fallback", e)
+            Log.w(TAG, "MediaStore mirror failed for $safeFileName; saving app-external fallback", e)
             runCatching {
                 val dir = File(
                     context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS),
-                    "NotaVault/$subFolder"
+                    "NotaVault/$safeSubFolder"
                 ).apply { mkdirs() }
-                File(dir, fileName).writeBytes(sourceBytes)
+                val target = File(dir, safeFileName)
+                if (target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
+                    target.writeBytes(sourceBytes)
+                }
             }
         }
     }
@@ -258,11 +267,23 @@ object ImageAssetHelper {
         }.getOrNull()
     }
 
+    private val thumbnailCache = object : LruCache<Int, Bitmap>(32) {}
+
+    fun clearThumbnailCache() {
+        thumbnailCache.evictAll()
+    }
+
     fun decodeThumbnailBase64(base64: String): Bitmap? {
         if (base64.isBlank()) return null
+        val key = base64.hashCode()
+        thumbnailCache.get(key)?.let { cached ->
+            if (!cached.isRecycled) return cached
+        }
         return runCatching {
             val bytes = Base64.decode(base64, Base64.NO_WRAP)
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also { bmp ->
+                thumbnailCache.put(key, bmp)
+            }
         }.getOrNull()
     }
 

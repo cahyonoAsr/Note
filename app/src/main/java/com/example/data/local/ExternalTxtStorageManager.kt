@@ -44,7 +44,30 @@ class ExternalTxtStorageManager(private val context: Context) {
         private const val JOURNAL_PREFIX = "recovery_journal_"
     }
 
-    private val dateFormatter = SimpleDateFormat("dd MMM yyyy HH:mm:ss", Locale("id", "ID"))
+    private fun formatTimestamp(millis: Long): String {
+        val formatter = SimpleDateFormat("dd MMM yyyy HH:mm:ss", Locale.forLanguageTag("id-ID"))
+        return formatter.format(Date(millis))
+    }
+
+    private fun sanitizeFileNameStrict(rawName: String, fallback: String): String {
+        val base = File(rawName).name
+            .replace(Regex("[^a-zA-Z0-9._\\-]"), "_")
+            .take(80)
+            .ifBlank { fallback }
+        return if (base.endsWith(".txt", ignoreCase = true)) base else "$base.txt"
+    }
+
+    private fun sanitizeUserIdForFile(userId: String): String =
+        userId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(80).ifBlank { "default" }
+
+    private fun writeConfinedBytes(dir: File, fileName: String, bytes: ByteArray) {
+        dir.mkdirs()
+        val target = File(dir, fileName)
+        if (!target.canonicalPath.startsWith(dir.canonicalPath + File.separator)) {
+            throw SecurityException("Invalid file path outside storage boundary")
+        }
+        target.writeBytes(bytes)
+    }
 
     fun getExternalFolderDisplayPath(): String {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -107,7 +130,7 @@ class ExternalTxtStorageManager(private val context: Context) {
                 if (folderName.isNotBlank()) {
                     appendLine("Folder     : $folderName")
                 }
-                appendLine("Diperbarui : ${dateFormatter.format(Date(note.updatedAtMillis))}")
+                appendLine("Diperbarui : ${formatTimestamp(note.updatedAtMillis)}")
                 appendLine("Karakter   : ${note.totalCharCount} (Tanpa batas)")
                 appendLine("--------------------------------------------------")
                 appendLine()
@@ -164,7 +187,10 @@ class ExternalTxtStorageManager(private val context: Context) {
         e2eeKey: SecretKey,
         hybridReadable: Boolean
     ): String = withContext(Dispatchers.IO) {
-        val fileName = note.txtFileName.ifBlank { buildSafeTxtFileName(note) }
+        val fileName = sanitizeFileNameStrict(
+            note.txtFileName.ifBlank { buildSafeTxtFileName(note) },
+            buildSafeTxtFileName(note)
+        )
         val textContent = buildTxtEnvelope(note, folderName, e2eeKey, hybridReadable)
         val bytes = textContent.toByteArray(StandardCharsets.UTF_8)
 
@@ -175,22 +201,22 @@ class ExternalTxtStorageManager(private val context: Context) {
                 val dir = File(
                     context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS),
                     "NotaVault"
-                ).apply { mkdirs() }
-                File(dir, fileName).writeBytes(bytes)
+                )
+                writeConfinedBytes(dir, fileName, bytes)
             }
         } catch (e: Exception) {
             Log.w(TAG, "External MediaStore TXT write failed; writing app-external fallback", e)
             val fallbackDir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS),
                 "NotaVault"
-            ).apply { mkdirs() }
-            File(fallbackDir, fileName).writeBytes(bytes)
+            )
+            writeConfinedBytes(fallbackDir, fileName, bytes)
         }
 
         // Also keep a mirrored copy in internal app vault folder for zero-fail auto-recovery
         try {
-            val mirrorDir = File(context.filesDir, "txt_mirror").apply { mkdirs() }
-            File(mirrorDir, fileName).writeBytes(bytes)
+            val mirrorDir = File(context.filesDir, "txt_mirror")
+            writeConfinedBytes(mirrorDir, fileName, bytes)
         } catch (e: Exception) {
             Log.w(TAG, "Internal TXT mirror write failed", e)
         }
@@ -271,8 +297,14 @@ class ExternalTxtStorageManager(private val context: Context) {
                 put("savedAt", System.currentTimeMillis())
                 put("notes", arr)
             }
-            val tmpFile = File(context.filesDir, "${JOURNAL_PREFIX}${userId}.tmp")
-            val targetFile = File(context.filesDir, "${JOURNAL_PREFIX}${userId}.nvbackup")
+            val safeUid = sanitizeUserIdForFile(userId)
+            val tmpFile = File(context.filesDir, "${JOURNAL_PREFIX}${safeUid}.tmp")
+            val targetFile = File(context.filesDir, "${JOURNAL_PREFIX}${safeUid}.nvbackup")
+            if (!tmpFile.canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator) ||
+                !targetFile.canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator)
+            ) {
+                throw SecurityException("Invalid journal path")
+            }
             tmpFile.writeText(root.toString(), StandardCharsets.UTF_8)
             if (!tmpFile.renameTo(targetFile)) {
                 targetFile.writeText(root.toString(), StandardCharsets.UTF_8)
@@ -280,6 +312,30 @@ class ExternalTxtStorageManager(private val context: Context) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update crash recovery journal", e)
+        }
+    }
+
+    /**
+     * Background app-health maintenance: prunes stale temporary export files (>24h) and orphaned `.tmp` journals.
+     */
+    suspend fun pruneStaleTempFiles() = withContext(Dispatchers.IO) {
+        val cutoffMillis = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        runCatching {
+            val exportCacheDir = File(context.cacheDir, "exports")
+            if (exportCacheDir.exists() && exportCacheDir.isDirectory) {
+                exportCacheDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.lastModified() < cutoffMillis) {
+                        file.delete()
+                    }
+                }
+            }
+            context.filesDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith(JOURNAL_PREFIX) && file.name.endsWith(".tmp") &&
+                    file.lastModified() < cutoffMillis
+                ) {
+                    file.delete()
+                }
+            }
         }
     }
 
@@ -357,7 +413,8 @@ class ExternalTxtStorageManager(private val context: Context) {
         }
 
         // 3. Scan atomic crash-recovery journal
-        val journalFile = File(context.filesDir, "${JOURNAL_PREFIX}${userId}.nvbackup")
+        val safeUid = sanitizeUserIdForFile(userId)
+        val journalFile = File(context.filesDir, "${JOURNAL_PREFIX}${safeUid}.nvbackup")
         if (journalFile.exists()) {
             runCatching {
                 val root = JSONObject(journalFile.readText(StandardCharsets.UTF_8))

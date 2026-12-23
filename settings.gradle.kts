@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "NotaVault"
+rootProject.name = "CatatanAI"
 
 include(":app")

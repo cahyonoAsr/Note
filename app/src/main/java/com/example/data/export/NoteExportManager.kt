@@ -43,21 +43,24 @@ data class ExportResult(
  */
 class NoteExportManager(private val context: Context) {
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale("id", "ID"))
-    private val fileStampFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    private fun formatDisplayDate(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.forLanguageTag("id-ID")).format(Date(millis))
+
+    private fun formatFileStamp(): String =
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
     suspend fun exportNotes(
         notes: List<NoteItem>,
         folders: Map<String, FolderItem>,
         format: ExportFormat,
-        baseName: String = "NotaVault_Export"
+        baseName: String = "CatatanAI_Export"
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         runCatching {
             val safeBase = baseName
                 .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
                 .take(40)
-                .ifBlank { "NotaVault" }
-            val fileName = "${safeBase}_${fileStampFormat.format(Date())}.${format.extension}"
+                .ifBlank { "CatatanAI" }
+            val fileName = "${safeBase}_${formatFileStamp()}.${format.extension}"
 
             val bytes: ByteArray = when (format) {
                 ExportFormat.TXT -> buildTxtBytes(notes, folders)
@@ -128,7 +131,7 @@ class NoteExportManager(private val context: Context) {
                 appendLine("JENIS: ${note.noteType.label}")
                 val folderName = folders[note.folderId]?.name.orEmpty()
                 if (folderName.isNotBlank()) appendLine("FOLDER: $folderName")
-                appendLine("DIPERBARUI: ${dateFormat.format(Date(note.updatedAtMillis))}")
+                appendLine("DIPERBARUI: ${formatDisplayDate(note.updatedAtMillis)}")
                 appendLine("--------------------------------------------------")
                 if (note.content.isNotBlank()) {
                     appendLine(note.content)
@@ -198,7 +201,7 @@ class NoteExportManager(private val context: Context) {
                 note.audioTranslation,
                 note.ocrText,
                 note.totalCharCount.toString(),
-                dateFormat.format(Date(note.updatedAtMillis))
+                formatDisplayDate(note.updatedAtMillis)
             ).joinToString(",") { csvEscape(it) }
             sb.appendLine(row)
         }
@@ -306,9 +309,9 @@ class NoteExportManager(private val context: Context) {
             drawWrappedText(note.title.ifBlank { "(Tanpa Judul)" }, titlePaint, 4f)
             val folderName = folders[note.folderId]?.name.orEmpty()
             val meta = buildString {
-                append("NotaVault • ${note.noteType.label}")
+                append("CatatanAI • ${note.noteType.label}")
                 if (folderName.isNotBlank()) append(" • Folder: $folderName")
-                append(" • ${dateFormat.format(Date(note.updatedAtMillis))}")
+                append(" • ${formatDisplayDate(note.updatedAtMillis)}")
             }
             drawWrappedText(meta, metaPaint, 10f)
 
@@ -398,7 +401,7 @@ class NoteExportManager(private val context: Context) {
                     val meta = buildString {
                         append("Jenis: ${note.noteType.label}")
                         if (folderName.isNotBlank()) append(" | Folder: $folderName")
-                        append(" | Diperbarui: ${dateFormat.format(Date(note.updatedAtMillis))}")
+                        append(" | Diperbarui: ${formatDisplayDate(note.updatedAtMillis)}")
                     }
                     append(docxParagraph(meta, bold = false, sizeHalfPts = 18))
 

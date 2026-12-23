@@ -44,6 +44,18 @@ object CryptoEngine {
     @Volatile
     private var cachedLocalKey: SecretKey? = null
 
+    private val derivedKeyCacheLock = Any()
+    private val derivedKeyCache = object : LinkedHashMap<String, SecretKey>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SecretKey>?): Boolean = size > 4
+    }
+
+    fun clearSensitiveMemoryCaches() {
+        synchronized(derivedKeyCacheLock) {
+            derivedKeyCache.clear()
+        }
+    }
+
+    @Synchronized
     private fun getOrCreateKeystoreKey(forceReload: Boolean = false): SecretKey {
         if (!forceReload) {
             cachedLocalKey?.let { return it }
@@ -102,15 +114,18 @@ object CryptoEngine {
      * Decrypts ciphertext using the hardware-backed Android Keystore master key.
      */
     fun decryptLocal(ciphertextBase64: String, ivBase64: String): String {
+        if (ciphertextBase64.isBlank() || ivBase64.isBlank()) return ""
         return try {
-            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
             val iv = Base64.decode(ivBase64, Base64.NO_WRAP)
+            if (iv.size != GCM_IV_BYTES) return ""
             val cipherBytes = Base64.decode(ciphertextBase64, Base64.NO_WRAP)
+            if (cipherBytes.isEmpty()) return ""
+            val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
             val spec = GCMParameterSpec(GCM_TAG_BITS, iv)
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreKey(), spec)
             String(cipher.doFinal(cipherBytes), StandardCharsets.UTF_8)
         } catch (e: Exception) {
-            Log.e(TAG, "Local keystore decryption failed", e)
+            Log.w(TAG, "Local keystore decryption failed")
             ""
         }
     }
@@ -126,10 +141,17 @@ object CryptoEngine {
 
     /**
      * Derives a 256-bit AES E2EE key from the user's UID, optional custom passphrase, and vault salt.
-     * Identical inputs on another signed-in device derive the exact same E2EE key without ever
-     * transmitting the key to the cloud.
+     * Caches the derived SecretKey in memory under a SHA-256 fingerprint so 100,000-iteration PBKDF2
+     * does not repeatedly burn CPU/battery across calls.
      */
     fun deriveE2eeKey(userId: String, passphrase: String, saltBase64: String): SecretKey {
+        val fingerprintBytes = MessageDigest.getInstance("SHA-256")
+            .digest("$userId|$passphrase|$saltBase64".toByteArray(StandardCharsets.UTF_8))
+        val cacheKey = Base64.encodeToString(fingerprintBytes, Base64.NO_WRAP)
+        synchronized(derivedKeyCacheLock) {
+            derivedKeyCache[cacheKey]?.let { return it }
+        }
+
         val saltBytes = try {
             Base64.decode(saltBase64, Base64.NO_WRAP)
         } catch (_: Exception) {
@@ -142,9 +164,17 @@ object CryptoEngine {
         }
         val spec = PBEKeySpec(secretChars, saltBytes, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val keyBytes = factory.generateSecret(spec).encoded
-        secretChars.fill('\u0000')
-        return SecretKeySpec(keyBytes, "AES")
+        val keyBytes = try {
+            factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            secretChars.fill('\u0000')
+        }
+        val derived = SecretKeySpec(keyBytes, "AES")
+        synchronized(derivedKeyCacheLock) {
+            derivedKeyCache[cacheKey] = derived
+        }
+        return derived
     }
 
     /**
@@ -167,9 +197,12 @@ object CryptoEngine {
      * or if integrity authentication fails.
      */
     fun decryptE2ee(ciphertextBase64: String, ivBase64: String, key: SecretKey): String? {
+        if (ciphertextBase64.isBlank() || ivBase64.isBlank()) return null
         return try {
             val iv = Base64.decode(ivBase64, Base64.NO_WRAP)
+            if (iv.size != GCM_IV_BYTES) return null
             val cipherBytes = Base64.decode(ciphertextBase64, Base64.NO_WRAP)
+            if (cipherBytes.isEmpty()) return null
             val cipher = Cipher.getInstance(AES_GCM_TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             String(cipher.doFinal(cipherBytes), StandardCharsets.UTF_8)

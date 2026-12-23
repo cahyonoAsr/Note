@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.app.Activity
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -156,7 +158,7 @@ import com.example.ui.theme.NoteCardColors
 import com.example.ui.theme.VaultEncryptedGreen
 import com.example.ui.theme.VaultEncryptedGreenDark
 import com.example.ui.viewmodel.ActiveScreen
-import com.example.ui.viewmodel.NotaVaultUiState
+import com.example.ui.viewmodel.HomeUiSlice
 import com.example.ui.viewmodel.NotaVaultViewModel
 import kotlinx.coroutines.launch
 import java.io.File
@@ -164,13 +166,15 @@ import java.io.File
 @Composable
 fun HomeScreen(
     user: VaultUserProfile,
-    uiState: NotaVaultUiState,
+    homeUi: HomeUiSlice,
     notes: List<NoteItem>,
     folders: List<FolderItem>,
     settings: VaultSettings,
     viewModel: NotaVaultViewModel,
+    isHomeScreenActive: Boolean = true,
     cardBoundsMap: MutableMap<String, Rect>? = null,
-    hiddenMorphNoteId: String? = null
+    hiddenMorphNoteId: String? = null,
+    onActivateFrostCover: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -186,6 +190,29 @@ fun HomeScreen(
     var readerTargetNote by remember { mutableStateOf<NoteItem?>(null) }
     var newFolderName by remember { mutableStateOf("") }
     var unlockPassphraseInput by remember { mutableStateOf("") }
+
+    BackHandler(enabled = isHomeScreenActive && fabExpanded) {
+        fabExpanded = false
+    }
+
+    BackHandler(enabled = isHomeScreenActive && drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
+
+    // Pressing Back on root Home closes the Activity cleanly so edited notes rise to the top on next launch
+    BackHandler(
+        enabled = isHomeScreenActive &&
+            !drawerState.isOpen &&
+            !fabExpanded &&
+            readerTargetNote == null &&
+            !showCreateFolderDialog &&
+            !showManageFoldersDialog &&
+            !showSmartSearchDialog &&
+            !homeUi.needsPassphraseUnlock
+    ) {
+        viewModel.onAppClosing()
+        (context as? Activity)?.finish()
+    }
 
     DisposableEffect(Unit) {
         onDispose { homeVoiceReader.release() }
@@ -204,14 +231,14 @@ fun HomeScreen(
             scope.launch {
                 val bmp = ImageAssetHelper.loadBitmapForAi(context, uri)
                 if (bmp != null) {
-                    viewModel.runSmartVisualSearch(uiState.searchQuery, bmp)
+                    viewModel.runSmartVisualSearch(homeUi.searchQuery, bmp)
                 }
             }
         }
     }
 
-    LaunchedEffect(uiState.snackbarMessage) {
-        val msg = uiState.snackbarMessage
+    LaunchedEffect(homeUi.snackbarMessage) {
+        val msg = homeUi.snackbarMessage
         if (!msg.isNullOrBlank()) {
             snackbarHostState.showSnackbar(msg)
             viewModel.dismissSnackbar()
@@ -222,10 +249,10 @@ fun HomeScreen(
         drawerState = drawerState,
         drawerContent = {
             NotaVaultDrawerContent(
-                selectedSection = uiState.selectedSection,
-                selectedFolderId = uiState.selectedFolderId,
+                selectedSection = homeUi.selectedSection,
+                selectedFolderId = homeUi.selectedFolderId,
                 folders = folders,
-                storedTxtCount = uiState.storedTxtCount,
+                storedTxtCount = homeUi.storedTxtCount,
                 onSelectSection = { section, folderId ->
                     viewModel.selectSection(section, folderId)
                     scope.launch { drawerState.close() }
@@ -239,6 +266,10 @@ fun HomeScreen(
                 onOpenRecoveryExport = {
                     viewModel.openScreen(ActiveScreen.RecoveryExport)
                     scope.launch { drawerState.close() }
+                },
+                onActivateFrostCover = {
+                    scope.launch { drawerState.close() }
+                    onActivateFrostCover()
                 },
                 onOpenSettings = {
                     viewModel.openScreen(ActiveScreen.Settings)
@@ -263,11 +294,12 @@ fun HomeScreen(
                 ) {
                     // Keep-style pill Search Bar
                     KeepTopSearchBar(
-                        query = uiState.searchQuery,
+                        query = homeUi.searchQuery,
                         onQueryChange = { viewModel.updateSearchQuery(it) },
                         gridView = settings.gridView,
+                        sortByNewest = settings.sortByNewest,
                         userPhotoUrl = user.photoUrl,
-                        userInitial = user.displayName.firstOrNull()?.uppercase() ?: "N",
+                        userInitial = user.displayName.firstOrNull()?.uppercase() ?: "C",
                         onMenuClick = { scope.launch { drawerState.open() } },
                         onScanSearchClick = { showSmartSearchDialog = true },
                         onToggleGrid = { viewModel.toggleGridView() },
@@ -277,18 +309,18 @@ fun HomeScreen(
 
                     // Compact E2EE + Offline AI + Sync Status Strip
                     VaultStatusStrip(
-                        sectionLabel = when (uiState.selectedSection) {
-                            NoteSection.FOLDER -> folderMap[uiState.selectedFolderId]?.name ?: "Folder"
-                            else -> uiState.selectedSection.label
+                        sectionLabel = when (homeUi.selectedSection) {
+                            NoteSection.FOLDER -> folderMap[homeUi.selectedFolderId]?.name ?: "Folder"
+                            else -> homeUi.selectedSection.label
                         },
-                        syncState = uiState.syncState,
+                        syncState = homeUi.syncState,
                         offlineAiOnly = settings.offlineAiOnly,
                         noteCount = notes.size,
                         onToggleOfflineAi = { viewModel.setOfflineAiOnly(!settings.offlineAiOnly) },
                         onRecoveryClick = { viewModel.openScreen(ActiveScreen.RecoveryExport) }
                     )
 
-                    if (uiState.isSmartSearching) {
+                    if (homeUi.isSmartSearching) {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -299,7 +331,7 @@ fun HomeScreen(
 
                     // Smart AI Search Result Banner
                     AnimatedVisibility(
-                        visible = uiState.smartSearchMatchedIds != null,
+                        visible = homeUi.smartSearchMatchedIds != null,
                         enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                         exit = fadeOut(tween(150)) + shrinkVertically(tween(170))
                     ) {
@@ -311,7 +343,7 @@ fun HomeScreen(
                                 .padding(horizontal = 16.dp, vertical = 6.dp)
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
@@ -322,32 +354,35 @@ fun HomeScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = uiState.smartSearchReasoning,
+                                    text = homeUi.smartSearchReasoning,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                                     modifier = Modifier.weight(1f)
                                 )
                                 IconButton(
-                                    onClick = { viewModel.clearSmartSearch() },
-                                    modifier = Modifier.size(32.dp)
+                                    onClick = { viewModel.clearSmartSearch() }
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Close,
                                         contentDescription = "Tutup pencarian pintar",
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Note Grid / List or Empty State
+                    // Note Grid / List or Empty State (avoid cold-start empty flash before Room emits)
                     if (notes.isEmpty()) {
-                        EmptyNotesPlaceholder(
-                            section = uiState.selectedSection,
-                            hasQuery = uiState.searchQuery.isNotBlank() || uiState.smartSearchMatchedIds != null,
-                            onCreateClick = { viewModel.createNewNote(NoteType.TEXT) }
-                        )
+                        if (homeUi.hasLoadedLocalNotes) {
+                            EmptyNotesPlaceholder(
+                                section = homeUi.selectedSection,
+                                hasQuery = homeUi.searchQuery.isNotBlank() || homeUi.smartSearchMatchedIds != null,
+                                onCreateClick = { viewModel.createNewNote(NoteType.TEXT) }
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize())
+                        }
                     } else {
                         val pinnedNotes = remember(notes) { notes.filter { it.pinned } }
                         val otherNotes = remember(notes) { notes.filter { !it.pinned } }
@@ -578,7 +613,7 @@ fun HomeScreen(
 
     // Smart Document Scan & Visual Search Dialog
     if (showSmartSearchDialog) {
-        var smartPrompt by remember { mutableStateOf(uiState.searchQuery) }
+        var smartPrompt by remember { mutableStateOf(homeUi.searchQuery) }
         AlertDialog(
             onDismissRequest = { showSmartSearchDialog = false },
             icon = {
@@ -638,7 +673,7 @@ fun HomeScreen(
     }
 
     // E2EE Passphrase Unlock Dialog (if signed in on a second device with custom passphrase)
-    if (uiState.needsPassphraseUnlock) {
+    if (homeUi.needsPassphraseUnlock) {
         AlertDialog(
             onDismissRequest = {},
             icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
@@ -682,8 +717,8 @@ fun HomeScreen(
             note = activeReaderNote,
             offlineAiOnly = settings.offlineAiOnly,
             voiceState = homeVoiceState,
-            readerMessages = uiState.readerMessages,
-            isReaderThinking = uiState.isReaderThinking,
+            readerMessages = homeUi.readerMessages,
+            isReaderThinking = homeUi.isReaderThinking,
             buildNarrationText = { targetNote, section ->
                 viewModel.buildNarrationText(targetNote, section)
             },
@@ -710,6 +745,7 @@ private fun KeepTopSearchBar(
     query: String,
     onQueryChange: (String) -> Unit,
     gridView: Boolean,
+    sortByNewest: Boolean,
     userPhotoUrl: String?,
     userInitial: String,
     onMenuClick: () -> Unit,
@@ -811,8 +847,16 @@ private fun KeepTopSearchBar(
             ) {
                 Icon(
                     imageVector = Icons.Filled.SwapVert,
-                    contentDescription = "Urutkan catatan berdasarkan tanggal dibuat",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    contentDescription = if (sortByNewest) {
+                        "Urutan terbaru di atas (ketuk untuk ubah)"
+                    } else {
+                        "Urutan terlama di atas (ketuk untuk ubah)"
+                    },
+                    tint = if (sortByNewest) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -1194,15 +1238,13 @@ private fun KeepNoteCard(
 
                     IconButton(
                         onClick = onReadWithAi,
-                        modifier = Modifier
-                            .size(30.dp)
-                            .testTag("card_reader_${note.id}")
+                        modifier = Modifier.testTag("card_reader_${note.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.RecordVoiceOver,
                             contentDescription = "Bacakan dengan Pembaca Gemini AI",
                             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -1332,6 +1374,7 @@ private fun NotaVaultDrawerContent(
     onCreateFolderClick: () -> Unit,
     onManageFoldersClick: () -> Unit,
     onOpenRecoveryExport: () -> Unit,
+    onActivateFrostCover: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     ModalDrawerSheet(
@@ -1354,7 +1397,7 @@ private fun NotaVaultDrawerContent(
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_notavault_custom_icon),
-                    contentDescription = "Ikon NotaVault",
+                    contentDescription = "Ikon CatatanAI",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.size(38.dp)
                 )
@@ -1486,6 +1529,14 @@ private fun NotaVaultDrawerContent(
                         icon = { Icon(Icons.Filled.Restore, contentDescription = null) },
                         colors = navColors,
                         modifier = Modifier.testTag("drawer_recovery_export_item")
+                    )
+                    NavigationDrawerItem(
+                        label = { Text("Layar Frost / Jam Hitam") },
+                        selected = false,
+                        onClick = onActivateFrostCover,
+                        icon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null) },
+                        colors = navColors,
+                        modifier = Modifier.testTag("drawer_frost_cover_item")
                     )
                     NavigationDrawerItem(
                         label = { Text(stringResource(R.string.drawer_settings)) },

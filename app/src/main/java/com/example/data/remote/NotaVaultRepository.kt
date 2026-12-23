@@ -16,6 +16,7 @@ import com.example.data.model.NoteType
 import com.example.data.model.OperationType
 import com.example.data.model.RecoveryReport
 import com.example.data.model.handleFirestoreError
+import com.example.media.ImageAssetHelper
 import com.example.security.CryptoEngine
 import com.example.security.VaultPreferences
 import com.google.firebase.Firebase
@@ -67,6 +68,12 @@ class NotaVaultRepository(
         private const val TAG = "NotaVaultRepo"
         private const val MAX_CLOUD_CIPHERTEXT_CHARS = 890_000
         const val LOCAL_OFFLINE_USER_ID = "local_offline_vault"
+
+        fun clearAllStaticCaches() {
+            CryptoEngine.clearSensitiveMemoryCaches()
+            LocalEntityMapper.clearDecryptionCaches()
+            ImageAssetHelper.clearThumbnailCache()
+        }
     }
 
     @Volatile
@@ -109,190 +116,193 @@ class NotaVaultRepository(
      * In Offline Local Mode (no Google Sign-In) or when the device profile is already synced,
      * derives the key locally with zero Firestore reads.
      */
-    suspend fun initializeVaultKey(userId: String, displayName: String): Result<Boolean> {
-        if (!isCloudSignedInFor(userId) || preferences.isVaultProfileSynced(userId)) {
-            val localSalt = preferences.getOrCreateLocalSalt(userId)
-            activeVaultSalt = localSalt
-            val savedPass = preferences.getCustomPassphrase(userId)
-            activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
-            return Result.success(true)
-        }
-
-        if (cloudQuotaExhausted) {
-            val localSalt = preferences.getOrCreateLocalSalt(userId)
-            activeVaultSalt = localSalt
-            val savedPass = preferences.getCustomPassphrase(userId)
-            activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
-            return Result.failure(IllegalStateException("Kuota harian Firestore tercapai."))
-        }
-
-        val docPath = "users/$userId"
-        var currentOp = OperationType.GET
-        return try {
-            val uid = requireUserId()
-            check(uid == userId) { "UID pengguna tidak cocok." }
-
-            val savedPassphrase = preferences.getCustomPassphrase(userId)
-            val userDocRef = db.collection("users").document(userId)
-            val cachedProfileSnap = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
-            val profileSnap = if (cachedProfileSnap != null && cachedProfileSnap.exists()) {
-                cachedProfileSnap
-            } else {
-                userDocRef.get().await()
+    suspend fun initializeVaultKey(userId: String, displayName: String): Result<Boolean> =
+        withContext(Dispatchers.Default) {
+            if (!isCloudSignedInFor(userId) || preferences.isVaultProfileSynced(userId)) {
+                val localSalt = preferences.getOrCreateLocalSalt(userId)
+                activeVaultSalt = localSalt
+                val savedPass = preferences.getCustomPassphrase(userId)
+                activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
+                return@withContext Result.success(true)
             }
 
-            if (profileSnap.exists()) {
-                val profile = profileSnap.toObject(
-                    FirestoreVaultProfile::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )
-                val salt = profile?.vaultSalt?.ifBlank { preferences.getOrCreateLocalSalt(userId) }
-                    ?: preferences.getOrCreateLocalSalt(userId)
-                preferences.saveLocalSalt(userId, salt)
-                activeVaultSalt = salt
+            if (cloudQuotaExhausted) {
+                val localSalt = preferences.getOrCreateLocalSalt(userId)
+                activeVaultSalt = localSalt
+                val savedPass = preferences.getCustomPassphrase(userId)
+                activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
+                return@withContext Result.failure(IllegalStateException("Kuota harian Firestore tercapai."))
+            }
 
-                val candidateKey = CryptoEngine.deriveE2eeKey(userId, savedPassphrase, salt)
-                val checkToken = profile?.keyCheckToken.orEmpty()
-                val matches = checkToken.isBlank() || CryptoEngine.verifyKeyCheckToken(checkToken, candidateKey)
-                activeE2eeKey = candidateKey
-                if (matches) {
-                    preferences.setVaultProfileSynced(userId, true)
+            val docPath = "users/$userId"
+            var currentOp = OperationType.GET
+            try {
+                val uid = requireUserId()
+                check(uid == userId) { "UID pengguna tidak cocok." }
+
+                val savedPassphrase = preferences.getCustomPassphrase(userId)
+                val userDocRef = db.collection("users").document(userId)
+                val cachedProfileSnap = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
+                val profileSnap = if (cachedProfileSnap != null && cachedProfileSnap.exists()) {
+                    cachedProfileSnap
+                } else {
+                    userDocRef.get().await()
                 }
-                Result.success(matches)
-            } else {
-                currentOp = OperationType.CREATE
-                val salt = preferences.getOrCreateLocalSalt(userId)
-                activeVaultSalt = salt
-                val key = CryptoEngine.deriveE2eeKey(userId, savedPassphrase, salt)
-                activeE2eeKey = key
 
-                val token = CryptoEngine.createKeyCheckToken(key)
-                val payload = mapOf(
-                    "userId" to userId,
-                    "displayName" to displayName.take(120),
-                    "vaultSalt" to salt,
-                    "keyCheckToken" to token,
-                    "encryptionVersion" to 1L,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                db.collection("users").document(userId).set(payload).await()
-                preferences.setVaultProfileSynced(userId, true)
-                Result.success(true)
+                if (profileSnap.exists()) {
+                    val profile = profileSnap.toObject(
+                        FirestoreVaultProfile::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    val salt = profile?.vaultSalt?.ifBlank { preferences.getOrCreateLocalSalt(userId) }
+                        ?: preferences.getOrCreateLocalSalt(userId)
+                    preferences.saveLocalSalt(userId, salt)
+                    activeVaultSalt = salt
+
+                    val candidateKey = CryptoEngine.deriveE2eeKey(userId, savedPassphrase, salt)
+                    val checkToken = profile?.keyCheckToken.orEmpty()
+                    val matches = checkToken.isBlank() || CryptoEngine.verifyKeyCheckToken(checkToken, candidateKey)
+                    activeE2eeKey = candidateKey
+                    if (matches) {
+                        preferences.setVaultProfileSynced(userId, true)
+                    }
+                    Result.success(matches)
+                } else {
+                    currentOp = OperationType.CREATE
+                    val salt = preferences.getOrCreateLocalSalt(userId)
+                    activeVaultSalt = salt
+                    val key = CryptoEngine.deriveE2eeKey(userId, savedPassphrase, salt)
+                    activeE2eeKey = key
+
+                    val token = CryptoEngine.createKeyCheckToken(key)
+                    val payload = mapOf(
+                        "userId" to userId,
+                        "displayName" to displayName.take(120),
+                        "vaultSalt" to salt,
+                        "keyCheckToken" to token,
+                        "encryptionVersion" to 1L,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    db.collection("users").document(userId).set(payload).await()
+                    preferences.setVaultProfileSynced(userId, true)
+                    Result.success(true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) {
+                    cloudQuotaExhausted = true
+                }
+                handleFirestoreError(e, currentOp, docPath)
+                // Fallback to local salt so offline encrypted Room & TXT still work seamlessly
+                val localSalt = preferences.getOrCreateLocalSalt(userId)
+                activeVaultSalt = localSalt
+                val savedPass = preferences.getCustomPassphrase(userId)
+                activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
+                Result.failure(e)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) {
-                cloudQuotaExhausted = true
-            }
-            handleFirestoreError(e, currentOp, docPath)
-            // Fallback to local salt so offline encrypted Room & TXT still work seamlessly
-            val localSalt = preferences.getOrCreateLocalSalt(userId)
-            activeVaultSalt = localSalt
-            val savedPass = preferences.getCustomPassphrase(userId)
-            activeE2eeKey = CryptoEngine.deriveE2eeKey(userId, savedPass, localSalt)
-            Result.failure(e)
         }
-    }
 
     /**
      * Unlocks an existing vault using a custom passphrase entered by the user.
      */
-    suspend fun unlockVaultWithPassphrase(userId: String, passphrase: String): Result<Boolean> {
-        val docPath = "users/$userId"
-        return try {
-            val userDocRef = db.collection("users").document(userId)
-            val cachedProfileSnap = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
-            val profileSnap = if (cachedProfileSnap != null && cachedProfileSnap.exists()) {
-                cachedProfileSnap
-            } else {
-                userDocRef.get().await()
+    suspend fun unlockVaultWithPassphrase(userId: String, passphrase: String): Result<Boolean> =
+        withContext(Dispatchers.Default) {
+            val docPath = "users/$userId"
+            try {
+                val userDocRef = db.collection("users").document(userId)
+                val cachedProfileSnap = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
+                val profileSnap = if (cachedProfileSnap != null && cachedProfileSnap.exists()) {
+                    cachedProfileSnap
+                } else {
+                    userDocRef.get().await()
+                }
+                val profile = profileSnap.toObject(
+                    FirestoreVaultProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                val salt = profile?.vaultSalt?.ifBlank { activeVaultSalt }
+                    ?: preferences.getOrCreateLocalSalt(userId)
+                val candidateKey = CryptoEngine.deriveE2eeKey(userId, passphrase, salt)
+                val token = profile?.keyCheckToken.orEmpty()
+                val valid = token.isBlank() || CryptoEngine.verifyKeyCheckToken(token, candidateKey)
+                if (valid) {
+                    activeVaultSalt = salt
+                    activeE2eeKey = candidateKey
+                    preferences.saveLocalSalt(userId, salt)
+                    preferences.saveCustomPassphrase(userId, passphrase)
+                    preferences.setVaultProfileSynced(userId, true)
+                }
+                Result.success(valid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) cloudQuotaExhausted = true
+                handleFirestoreError(e, OperationType.GET, docPath)
+                Result.failure(e)
             }
-            val profile = profileSnap.toObject(
-                FirestoreVaultProfile::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            )
-            val salt = profile?.vaultSalt?.ifBlank { activeVaultSalt }
-                ?: preferences.getOrCreateLocalSalt(userId)
-            val candidateKey = CryptoEngine.deriveE2eeKey(userId, passphrase, salt)
-            val token = profile?.keyCheckToken.orEmpty()
-            val valid = token.isBlank() || CryptoEngine.verifyKeyCheckToken(token, candidateKey)
-            if (valid) {
-                activeVaultSalt = salt
-                activeE2eeKey = candidateKey
-                preferences.saveLocalSalt(userId, salt)
-                preferences.saveCustomPassphrase(userId, passphrase)
-                preferences.setVaultProfileSynced(userId, true)
-            }
-            Result.success(valid)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) cloudQuotaExhausted = true
-            handleFirestoreError(e, OperationType.GET, docPath)
-            Result.failure(e)
         }
-    }
 
     /**
      * Rotates the user's E2EE passphrase, updates the cloud keyCheckToken, and re-encrypts
      * all existing notes & folders seamlessly.
      */
-    suspend fun updateVaultPassphrase(userId: String, newPassphrase: String): Result<Unit> {
-        val docPath = "users/$userId"
-        return try {
-            val currentNotes = localDb.noteDao().getAllNotesSnapshot(userId).map { LocalEntityMapper.toDomain(it) }
-            val currentFolders = localDb.folderDao().getAllFoldersSnapshot(userId).map { LocalEntityMapper.toFolderDomain(it) }
+    suspend fun updateVaultPassphrase(userId: String, newPassphrase: String): Result<Unit> =
+        withContext(Dispatchers.Default) {
+            val docPath = "users/$userId"
+            try {
+                val currentNotes = LocalEntityMapper.toDomainListFast(localDb.noteDao().getAllNotesSnapshot(userId))
+                val currentFolders = localDb.folderDao().getAllFoldersSnapshot(userId).map { LocalEntityMapper.toFolderDomain(it) }
 
-            val newSalt = CryptoEngine.generateSaltBase64()
-            val newKey = CryptoEngine.deriveE2eeKey(userId, newPassphrase, newSalt)
-            val newCheckToken = CryptoEngine.createKeyCheckToken(newKey)
+                val newSalt = CryptoEngine.generateSaltBase64()
+                val newKey = CryptoEngine.deriveE2eeKey(userId, newPassphrase, newSalt)
+                val newCheckToken = CryptoEngine.createKeyCheckToken(newKey)
 
-            val cloudEnabled = isCloudSignedInFor(userId) && !cloudQuotaExhausted
-            if (cloudEnabled) {
-                val uid = requireUserId()
-                check(uid == userId) { "UID pengguna tidak cocok." }
-                db.collection("users").document(userId).update(
-                    mapOf(
-                        "vaultSalt" to newSalt,
-                        "keyCheckToken" to newCheckToken,
-                        "encryptionVersion" to 1L,
-                        "updatedAt" to FieldValue.serverTimestamp()
+                val cloudEnabled = isCloudSignedInFor(userId) && !cloudQuotaExhausted
+                if (cloudEnabled) {
+                    val uid = requireUserId()
+                    check(uid == userId) { "UID pengguna tidak cocok." }
+                    db.collection("users").document(userId).update(
+                        mapOf(
+                            "vaultSalt" to newSalt,
+                            "keyCheckToken" to newCheckToken,
+                            "encryptionVersion" to 1L,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                    preferences.setVaultProfileSynced(userId, true)
+                }
+
+                activeVaultSalt = newSalt
+                activeE2eeKey = newKey
+                preferences.saveLocalSalt(userId, newSalt)
+                preferences.saveCustomPassphrase(userId, newPassphrase)
+
+                // Re-encrypt all folders & notes with the new key
+                val settings = preferences.observeSettings(userId).first()
+                val folderMap = currentFolders.associateBy { it.id }
+                currentFolders.forEach { folder ->
+                    saveFolder(userId, folder)
+                }
+                currentNotes.forEach { note ->
+                    saveNote(
+                        userId = userId,
+                        note = note,
+                        folderName = folderMap[note.folderId]?.name.orEmpty(),
+                        hybridReadableTxt = settings.hybridReadableTxt,
+                        syncToCloud = cloudEnabled && settings.autoSyncCloud
                     )
-                ).await()
-                preferences.setVaultProfileSynced(userId, true)
+                }
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) cloudQuotaExhausted = true
+                handleFirestoreError(e, OperationType.UPDATE, docPath)
+                Result.failure(e)
             }
-
-            activeVaultSalt = newSalt
-            activeE2eeKey = newKey
-            preferences.saveLocalSalt(userId, newSalt)
-            preferences.saveCustomPassphrase(userId, newPassphrase)
-
-            // Re-encrypt all folders & notes with the new key
-            val settings = preferences.observeSettings(userId).first()
-            val folderMap = currentFolders.associateBy { it.id }
-            currentFolders.forEach { folder ->
-                saveFolder(userId, folder)
-            }
-            currentNotes.forEach { note ->
-                saveNote(
-                    userId = userId,
-                    note = note,
-                    folderName = folderMap[note.folderId]?.name.orEmpty(),
-                    hybridReadableTxt = settings.hybridReadableTxt,
-                    syncToCloud = cloudEnabled && settings.autoSyncCloud
-                )
-            }
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) cloudQuotaExhausted = true
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
         }
-    }
 
     fun getActiveKey(userId: String): SecretKey {
         activeE2eeKey?.let { return it }
@@ -307,7 +317,7 @@ class NotaVaultRepository(
 
     fun observeLocalNotes(userId: String): Flow<List<NoteItem>> =
         localDb.noteDao().observeNotes(userId)
-            .map { list -> list.map { LocalEntityMapper.toDomain(it) } }
+            .map { list -> LocalEntityMapper.toDomainListFast(list) }
             .flowOn(Dispatchers.Default)
 
     fun observeLocalFolders(userId: String): Flow<List<FolderItem>> =
@@ -449,7 +459,7 @@ class NotaVaultRepository(
         cloudNotes: List<NoteItem>,
         folders: Map<String, FolderItem>,
         hybridReadableTxt: Boolean
-    ) {
+    ) = withContext(Dispatchers.IO) {
         val key = getActiveKey(userId)
         val existingLocal = localDb.noteDao().getAllNotesSnapshot(userId).associateBy { it.id }
         val toUpsert = mutableListOf<NoteItem>()
@@ -476,7 +486,7 @@ class NotaVaultRepository(
             } else {
                 cloud
             }
-            if (localEntity == null || merged.updatedAtMillis >= localEntity.updatedAtMillis) {
+            if (localEntity == null || merged.updatedAtMillis > localEntity.updatedAtMillis) {
                 toUpsert.add(merged)
             }
         }
@@ -487,15 +497,16 @@ class NotaVaultRepository(
                 val folderName = folders[note.folderId]?.name.orEmpty()
                 txtStorage.saveNoteAsTxt(note, folderName, key, hybridReadableTxt)
             }
+            val allLocal = LocalEntityMapper.toDomainListFast(localDb.noteDao().getAllNotesSnapshot(userId))
+            txtStorage.writeRecoveryJournal(userId, allLocal, key)
         }
-        val allLocal = localDb.noteDao().getAllNotesSnapshot(userId).map { LocalEntityMapper.toDomain(it) }
-        txtStorage.writeRecoveryJournal(userId, allLocal, key)
     }
 
-    suspend fun mergeCloudFoldersToLocal(userId: String, cloudFolders: List<FolderItem>) {
-        if (cloudFolders.isEmpty()) return
-        localDb.folderDao().upsertFolders(cloudFolders.map { LocalEntityMapper.toFolderEntity(userId, it) })
-    }
+    suspend fun mergeCloudFoldersToLocal(userId: String, cloudFolders: List<FolderItem>) =
+        withContext(Dispatchers.IO) {
+            if (cloudFolders.isEmpty()) return@withContext
+            localDb.folderDao().upsertFolders(cloudFolders.map { LocalEntityMapper.toFolderEntity(userId, it) })
+        }
 
     // --- MUTATIONS: LOCAL ROOM + EXTERNAL .TXT + ENCRYPTED CLOUD FIRESTORE ---
 
@@ -546,7 +557,7 @@ class NotaVaultRepository(
 
         // 2. Write external `.txt` file + update atomic recovery journal
         txtStorage.saveNoteAsTxt(updatedNote, folderName, key, hybridReadableTxt)
-        val allLocal = localDb.noteDao().getAllNotesSnapshot(userId).map { LocalEntityMapper.toDomain(it) }
+        val allLocal = LocalEntityMapper.toDomainListFast(localDb.noteDao().getAllNotesSnapshot(userId))
         txtStorage.writeRecoveryJournal(userId, allLocal, key)
 
         if (!syncToCloud || !isCloudSignedInFor(userId) || cloudQuotaExhausted) {
@@ -625,116 +636,119 @@ class NotaVaultRepository(
         }
     }
 
-    suspend fun deleteNotePermanently(userId: String, noteId: String): Result<Unit> {
-        val safeId = sanitizeDocId(noteId)
-        localDb.noteDao().deleteNoteById(userId, safeId)
-        val allLocalAfter = localDb.noteDao().getAllNotesSnapshot(userId).map { LocalEntityMapper.toDomain(it) }
-        txtStorage.writeRecoveryJournal(userId, allLocalAfter, getActiveKey(userId))
+    suspend fun deleteNotePermanently(userId: String, noteId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val safeId = sanitizeDocId(noteId)
+            localDb.noteDao().deleteNoteById(userId, safeId)
+            val allLocalAfter = LocalEntityMapper.toDomainListFast(localDb.noteDao().getAllNotesSnapshot(userId))
+            txtStorage.writeRecoveryJournal(userId, allLocalAfter, getActiveKey(userId))
 
-        if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
-            return Result.success(Unit)
-        }
-        val docPath = "users/$userId/notes/$safeId"
-        return try {
-            val uid = requireUserId()
-            check(uid == userId) { "UID pengguna tidak cocok." }
-            db.collection("users").document(userId).collection("notes").document(safeId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) {
-                cloudQuotaExhausted = true
+            if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
+                return@withContext Result.success(Unit)
             }
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
+            val docPath = "users/$userId/notes/$safeId"
+            try {
+                val uid = requireUserId()
+                check(uid == userId) { "UID pengguna tidak cocok." }
+                db.collection("users").document(userId).collection("notes").document(safeId).delete().await()
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) {
+                    cloudQuotaExhausted = true
+                }
+                handleFirestoreError(e, OperationType.DELETE, docPath)
+                Result.failure(e)
+            }
         }
-    }
 
-    suspend fun saveFolder(userId: String, folder: FolderItem): Result<FolderItem> {
-        val safeId = sanitizeDocId(folder.id.ifBlank { "fld_${System.currentTimeMillis()}" })
-        val existedLocallyBefore = localDb.folderDao().getAllFoldersSnapshot(userId).any { it.id == safeId }
-        val now = System.currentTimeMillis()
-        val updatedFolder = folder.copy(id = safeId, updatedAtMillis = now)
-        localDb.folderDao().upsertFolder(LocalEntityMapper.toFolderEntity(userId, updatedFolder))
+    suspend fun saveFolder(userId: String, folder: FolderItem): Result<FolderItem> =
+        withContext(Dispatchers.IO) {
+            val safeId = sanitizeDocId(folder.id.ifBlank { "fld_${System.currentTimeMillis()}" })
+            val existedLocallyBefore = localDb.folderDao().getAllFoldersSnapshot(userId).any { it.id == safeId }
+            val now = System.currentTimeMillis()
+            val updatedFolder = folder.copy(id = safeId, updatedAtMillis = now)
+            localDb.folderDao().upsertFolder(LocalEntityMapper.toFolderEntity(userId, updatedFolder))
 
-        if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
-            return Result.success(updatedFolder)
-        }
+            if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
+                return@withContext Result.success(updatedFolder)
+            }
 
-        val docPath = "users/$userId/folders/$safeId"
-        return try {
-            val uid = requireUserId()
-            check(uid == userId) { "UID pengguna tidak cocok." }
+            val docPath = "users/$userId/folders/$safeId"
+            try {
+                val uid = requireUserId()
+                check(uid == userId) { "UID pengguna tidak cocok." }
 
-            val key = getActiveKey(userId)
-            val encryptedName = CryptoEngine.encryptE2ee(updatedFolder.name.trim(), key)
-            val docRef = db.collection("users").document(userId).collection("folders").document(safeId)
+                val key = getActiveKey(userId)
+                val encryptedName = CryptoEngine.encryptE2ee(updatedFolder.name.trim(), key)
+                val docRef = db.collection("users").document(userId).collection("folders").document(safeId)
 
-            val updateFields = mapOf(
-                "encryptedName" to encryptedName.ciphertextBase64,
-                "iv" to encryptedName.ivBase64,
-                "colorIndex" to updatedFolder.colorIndex.coerceIn(0, 12).toLong(),
-                "sortOrder" to updatedFolder.sortOrder.coerceIn(0, 10000).toLong(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val createFields = updateFields + mapOf(
-                "userId" to userId,
-                "createdAt" to FieldValue.serverTimestamp()
-            )
+                val updateFields = mapOf(
+                    "encryptedName" to encryptedName.ciphertextBase64,
+                    "iv" to encryptedName.ivBase64,
+                    "colorIndex" to updatedFolder.colorIndex.coerceIn(0, 12).toLong(),
+                    "sortOrder" to updatedFolder.sortOrder.coerceIn(0, 10000).toLong(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val createFields = updateFields + mapOf(
+                    "userId" to userId,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
 
-            if (existedLocallyBefore) {
-                try {
-                    docRef.update(updateFields).await()
-                } catch (notFoundOrOther: FirebaseFirestoreException) {
-                    if (notFoundOrOther.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                        docRef.set(createFields).await()
+                if (existedLocallyBefore) {
+                    try {
+                        docRef.update(updateFields).await()
+                    } catch (notFoundOrOther: FirebaseFirestoreException) {
+                        if (notFoundOrOther.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            docRef.set(createFields).await()
+                        } else {
+                            throw notFoundOrOther
+                        }
+                    }
+                } else {
+                    val exists = docRef.get().await().exists()
+                    if (exists) {
+                        docRef.update(updateFields).await()
                     } else {
-                        throw notFoundOrOther
+                        docRef.set(createFields).await()
                     }
                 }
-            } else {
-                val exists = docRef.get().await().exists()
-                if (exists) {
-                    docRef.update(updateFields).await()
-                } else {
-                    docRef.set(createFields).await()
+                Result.success(updatedFolder)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) {
+                    cloudQuotaExhausted = true
                 }
+                handleFirestoreError(e, OperationType.WRITE, docPath)
+                Result.failure(e)
             }
-            Result.success(updatedFolder)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) {
-                cloudQuotaExhausted = true
-            }
-            handleFirestoreError(e, OperationType.WRITE, docPath)
-            Result.failure(e)
         }
-    }
 
-    suspend fun deleteFolder(userId: String, folderId: String): Result<Unit> {
-        val safeId = sanitizeDocId(folderId)
-        localDb.folderDao().deleteFolderById(userId, safeId)
-        if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
-            return Result.success(Unit)
-        }
-        val docPath = "users/$userId/folders/$safeId"
-        return try {
-            val uid = requireUserId()
-            check(uid == userId) { "UID pengguna tidak cocok." }
-            db.collection("users").document(userId).collection("folders").document(safeId).delete().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (isQuotaExhaustedError(e)) {
-                cloudQuotaExhausted = true
+    suspend fun deleteFolder(userId: String, folderId: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val safeId = sanitizeDocId(folderId)
+            localDb.folderDao().deleteFolderById(userId, safeId)
+            if (!isCloudSignedInFor(userId) || cloudQuotaExhausted) {
+                return@withContext Result.success(Unit)
             }
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
+            val docPath = "users/$userId/folders/$safeId"
+            try {
+                val uid = requireUserId()
+                check(uid == userId) { "UID pengguna tidak cocok." }
+                db.collection("users").document(userId).collection("folders").document(safeId).delete().await()
+                Result.success(Unit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isQuotaExhaustedError(e)) {
+                    cloudQuotaExhausted = true
+                }
+                handleFirestoreError(e, OperationType.DELETE, docPath)
+                Result.failure(e)
+            }
         }
-    }
 
     /**
      * Runs automatic recovery from external `.txt` E2EE blocks and the crash-recovery journal,
@@ -745,7 +759,7 @@ class NotaVaultRepository(
         folders: Map<String, FolderItem>,
         hybridReadableTxt: Boolean,
         syncToCloud: Boolean
-    ): RecoveryReport {
+    ): RecoveryReport = withContext(Dispatchers.IO) {
         val existingIds = localDb.noteDao().getAllNotesSnapshot(userId).map { it.id }.toSet()
         val key = getActiveKey(userId)
         val (recoveredNotes, report) = txtStorage.recoverNotes(userId, existingIds, key)
@@ -759,12 +773,20 @@ class NotaVaultRepository(
             )
         }
         preferences.recordRecoveryTimestamp(report.timestampMillis)
-        return report
+        report
     }
 
     fun getExternalTxtFolderPath(): String = txtStorage.getExternalFolderDisplayPath()
 
     fun countLocalTxtFiles(): Int = txtStorage.countStoredTxtFiles()
+
+    suspend fun countLocalTxtFilesAsync(): Int = withContext(Dispatchers.IO) {
+        txtStorage.countStoredTxtFiles()
+    }
+
+    suspend fun performBackgroundHealthMaintenance() {
+        txtStorage.pruneStaleTempFiles()
+    }
 
     private fun sanitizeDocId(raw: String): String {
         val cleaned = raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "")

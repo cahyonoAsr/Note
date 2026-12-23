@@ -952,7 +952,7 @@ fun NoteEditorScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Text("Asisten AI NotaVault", style = MaterialTheme.typography.titleMedium)
+                    Text("Asisten AI CatatanAI", style = MaterialTheme.typography.titleMedium)
                 }
                 Text(
                     text = "Fitur Cerdas untuk Catatan Anda (100% Offline / Cloud Hibrida):",

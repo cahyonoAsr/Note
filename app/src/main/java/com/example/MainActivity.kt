@@ -1,7 +1,13 @@
 package com.example
 
+import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,10 +29,13 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,6 +50,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -52,6 +62,8 @@ import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -79,6 +91,8 @@ import com.example.security.configureAppCheck
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOutVault
 import com.example.ui.screens.CanvasEditorScreen
+import com.example.ui.screens.FrostCoverOverlay
+import com.example.ui.screens.FrostCoverTheme
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.NoteEditorScreen
 import com.example.ui.screens.RecoveryExportScreen
@@ -86,12 +100,20 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.NotaVaultTheme
 import com.example.ui.theme.NoteCardColors
 import com.example.ui.viewmodel.ActiveScreen
+import com.example.ui.viewmodel.AiTaskState
 import com.example.ui.viewmodel.NotaVaultViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class VaultUserProfile(
     val uid: String,
@@ -101,7 +123,120 @@ data class VaultUserProfile(
     val isCloudSignedIn: Boolean
 )
 
+private data class MorphRoundedClipShape(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val cornerPx: Float
+) : Shape {
+    override fun createOutline(
+        size: Size,
+        layoutDirection: LayoutDirection,
+        density: Density
+    ): Outline = Outline.Rounded(
+        RoundRect(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            cornerRadius = CornerRadius(cornerPx, cornerPx)
+        )
+    )
+}
+
+class UserActivityTracker {
+    private val lastActivityElapsedMs = AtomicLong(SystemClock.elapsedRealtime())
+    private val pointerDown = AtomicBoolean(false)
+
+    private val _isResumed = MutableStateFlow(true)
+    val isResumed: StateFlow<Boolean> = _isResumed.asStateFlow()
+
+    private val _hasWindowFocus = MutableStateFlow(true)
+    val hasWindowFocus: StateFlow<Boolean> = _hasWindowFocus.asStateFlow()
+
+    fun markActive() {
+        lastActivityElapsedMs.set(SystemClock.elapsedRealtime())
+    }
+
+    fun onTouchEvent(ev: MotionEvent?) {
+        markActive()
+        when (ev?.actionMasked) {
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_MOVE -> pointerDown.set(true)
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> pointerDown.set(false)
+        }
+    }
+
+    fun setPointerPressed(pressed: Boolean) {
+        markActive()
+        pointerDown.set(pressed)
+    }
+
+    fun onResumedChanged(resumed: Boolean) {
+        _isResumed.value = resumed
+        pointerDown.set(false)
+        markActive()
+    }
+
+    fun onWindowFocusChanged(focused: Boolean) {
+        _hasWindowFocus.value = focused
+        if (!focused) {
+            pointerDown.set(false)
+        }
+        markActive()
+    }
+
+    fun isPointerCurrentlyDown(): Boolean = pointerDown.get()
+
+    fun idleDurationMillis(): Long =
+        (SystemClock.elapsedRealtime() - lastActivityElapsedMs.get()).coerceAtLeast(0L)
+}
+
 class MainActivity : ComponentActivity() {
+    val activityTracker = UserActivityTracker()
+
+    fun resetInteractionTimer() {
+        activityTracker.markActive()
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        activityTracker.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        activityTracker.markActive()
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent?): Boolean {
+        activityTracker.markActive()
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        activityTracker.markActive()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        activityTracker.onWindowFocusChanged(hasFocus)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activityTracker.onResumedChanged(true)
+    }
+
+    override fun onPause() {
+        activityTracker.onResumedChanged(false)
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -112,13 +247,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            NotaVaultAppRoot()
+            NotaVaultAppRoot(activityTracker = activityTracker)
         }
     }
 }
 
 @Composable
-private fun NotaVaultAppRoot() {
+private fun NotaVaultAppRoot(
+    activityTracker: UserActivityTracker
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val preferences = remember(context) { VaultPreferences(context.applicationContext) }
@@ -140,7 +277,7 @@ private fun NotaVaultAppRoot() {
             val u = currentUser!!
             VaultUserProfile(
                 uid = u.uid,
-                displayName = u.displayName ?: u.email ?: "Pengguna NotaVault",
+                displayName = u.displayName ?: u.email ?: "Pengguna CatatanAI",
                 email = u.email.orEmpty(),
                 photoUrl = u.photoUrl?.toString(),
                 isCloudSignedIn = true
@@ -187,11 +324,13 @@ private fun NotaVaultAppRoot() {
             key("${profileState.uid}_${profileState.isCloudSignedIn}") {
                 NotaVaultSessionHost(
                     profile = profileState,
+                    activityTracker = activityTracker,
                     onSwitchToAuthScreen = {
                         scope.launch { preferences.setOfflineLocalSession(false) }
                         currentUser = Firebase.auth.currentUser
                     },
                     onSignedOut = {
+                        NotaVaultRepository.clearAllStaticCaches()
                         scope.launch { preferences.setOfflineLocalSession(false) }
                         currentUser = null
                     }
@@ -204,6 +343,7 @@ private fun NotaVaultAppRoot() {
 @Composable
 private fun NotaVaultSessionHost(
     profile: VaultUserProfile,
+    activityTracker: UserActivityTracker,
     onSwitchToAuthScreen: () -> Unit,
     onSignedOut: () -> Unit
 ) {
@@ -243,17 +383,22 @@ private fun NotaVaultSessionHost(
     )
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val homeUiState by viewModel.homeUiState.collectAsStateWithLifecycle()
     val visibleNotes by viewModel.visibleNotes.collectAsStateWithLifecycle()
     val allNotes by viewModel.allNotes.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
-    // Guarantee instant persistence flush whenever user minimizes, switches apps, or pauses the Activity
+    // Flush unsaved draft on pause/stop; reset session note order ONLY when Activity is actually closing
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, viewModel) {
+    DisposableEffect(lifecycleOwner, viewModel, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                viewModel.flushEditingNoteOnBackground()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> viewModel.flushEditingNoteOnBackground()
+                Lifecycle.Event.ON_STOP -> viewModel.onActivityStopped(
+                    isFinishing = (context as? Activity)?.isFinishing == true
+                )
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -287,7 +432,6 @@ private fun NotaVaultSessionHost(
         2 -> true
         else -> isSystemInDarkTheme()
     }
-    val systemDark = isSystemInDarkTheme()
     val density = LocalDensity.current
 
     val smoothDecelEasing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
@@ -363,32 +507,147 @@ private fun NotaVaultSessionHost(
         label = "home_parallax_progress"
     )
 
-    NotaVaultTheme(darkTheme = darkTheme) {
+    val isResumed by activityTracker.isResumed.collectAsStateWithLifecycle()
+    val hasWindowFocus by activityTracker.hasWindowFocus.collectAsStateWithLifecycle()
+    val isImeVisible = WindowInsets.ime.getBottom(density) > 0
+    val isUserActivelyBusy = isImeVisible ||
+        uiState.activeScreen == ActiveScreen.Settings ||
+        uiState.isSmartSearching ||
+        uiState.isReaderThinking ||
+        uiState.isDownloadingLangPack ||
+        uiState.isRecovering ||
+        uiState.aiTaskState is AiTaskState.Loading ||
+        uiState.aiTaskState is AiTaskState.Streaming
+
+    var isFrostCoverVisible by remember { mutableStateOf(false) }
+    var frostRevealFraction by remember { mutableFloatStateOf(0f) }
+
+    // Any typing, search query update, screen change, or setting adjustment marks user as active immediately
+    LaunchedEffect(
+        uiState.editingNote,
+        homeUiState.searchQuery,
+        uiState.activeScreen,
+        settings.frostTimeoutSeconds,
+        settings.frostCoverEnabled,
+        isUserActivelyBusy
+    ) {
+        activityTracker.markActive()
+    }
+
+    // Rock-solid idle watchdog: never triggers while typing, touching, scrolling, using dialogs, or adjusting Settings
+    LaunchedEffect(
+        settings.frostCoverEnabled,
+        settings.frostTimeoutSeconds,
+        isFrostCoverVisible,
+        isResumed,
+        hasWindowFocus,
+        isUserActivelyBusy
+    ) {
+        if (!isResumed || !hasWindowFocus || !settings.frostCoverEnabled || settings.frostTimeoutSeconds <= 0 || isFrostCoverVisible || isUserActivelyBusy) {
+            return@LaunchedEffect
+        }
+        val timeoutMs = settings.frostTimeoutSeconds * 1000L
+        while (isActive) {
+            if (activityTracker.isPointerCurrentlyDown()) {
+                activityTracker.markActive()
+                delay(350L)
+                continue
+            }
+            val idleMs = activityTracker.idleDurationMillis()
+            if (idleMs >= timeoutMs) {
+                isFrostCoverVisible = true
+                break
+            }
+            val remainingMs = (timeoutMs - idleMs).coerceIn(250L, 500L)
+            delay(remainingMs)
+        }
+    }
+
+    // Privacy screen lock (FLAG_SECURE blocks screenshots & recent apps thumbnails)
+    DisposableEffect(context, settings.privacyScreenLock) {
+        val window = (context as? Activity)?.window
+        if (window != null) {
+            if (settings.privacyScreenLock) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        onDispose { }
+    }
+
+    // Keep screen on ONLY while Frost Cover / Black Clock is active and user opted in
+    DisposableEffect(context, isFrostCoverVisible, settings.frostKeepScreenOn) {
+        val window = (context as? Activity)?.window
+        val shouldKeepOn = isFrostCoverVisible && settings.frostKeepScreenOn
+        if (window != null) {
+            if (shouldKeepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    val frostBlurModifier = if (
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        frostRevealFraction > 0.01f &&
+        settings.frostCoverTheme != FrostCoverTheme.BLACK_CLOCK.id
+    ) {
+        Modifier.blur((10f * frostRevealFraction * settings.frostIntensity).dp)
+    } else {
+        Modifier
+    }
+
+    NotaVaultTheme(
+        darkTheme = darkTheme,
+        colorThemeId = settings.appColorTheme
+    ) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .onSizeChanged { rootSize = it }
+                    .pointerInput(activityTracker) {
+                        awaitEachGesture {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val anyPressed = event.changes.any { it.pressed }
+                                activityTracker.setPointerPressed(anyPressed)
+                                if (!anyPressed) break
+                            }
+                        }
+                    }
             ) {
-                // Layer 0: HomeScreen remains permanently mounted and stationary during Keep card morphs
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            translationX = -size.width * 0.10f * secondaryOverlayProgress
-                        }
+                        .then(frostBlurModifier)
+                        .onSizeChanged { rootSize = it }
                 ) {
-                    HomeScreen(
-                        user = profile,
-                        uiState = uiState,
-                        notes = visibleNotes,
-                        folders = folders,
-                        settings = settings,
-                        viewModel = viewModel,
-                        cardBoundsMap = cardBoundsMap,
-                        hiddenMorphNoteId = hiddenMorphNoteId
-                    )
-                }
+                    // Layer 0: HomeScreen remains permanently mounted and stationary during Keep card morphs
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                translationX = -size.width * 0.10f * secondaryOverlayProgress
+                            }
+                    ) {
+                        HomeScreen(
+                            user = profile,
+                            homeUi = homeUiState,
+                            notes = visibleNotes,
+                            folders = folders,
+                            settings = settings,
+                            viewModel = viewModel,
+                            isHomeScreenActive = uiState.activeScreen == ActiveScreen.Home && !isFrostCoverVisible,
+                            cardBoundsMap = cardBoundsMap,
+                            hiddenMorphNoteId = hiddenMorphNoteId,
+                            onActivateFrostCover = { isFrostCoverVisible = true }
+                        )
+                    }
 
                 // Scrim for non-editor secondary overlays
                 if (secondaryOverlayProgress > 0.005f ||
@@ -428,7 +687,7 @@ private fun NotaVaultSessionHost(
                         ?: fallbackFabRect
 
                     val morphPalette = NoteCardColors.getOrElse(morphNote.colorIndex) { NoteCardColors.first() }
-                    val morphBgColor = if (systemDark) morphPalette.darkBg else morphPalette.lightBg
+                    val morphBgColor = if (darkTheme) morphPalette.darkBg else morphPalette.lightBg
 
                     fun computeMorphRectAndCorner(): Pair<Rect, Float> {
                         val m = editorMorphAnim.value.coerceIn(0f, 1f)
@@ -484,31 +743,29 @@ private fun NotaVaultSessionHost(
                                     val (rect, cornerPx) = computeMorphRectAndCorner()
                                     clip = true
                                     shadowElevation = morphElevationPx * m
-                                    shape = object : Shape {
-                                        override fun createOutline(
-                                            size: Size,
-                                            layoutDirection: LayoutDirection,
-                                            density: Density
-                                        ): Outline = Outline.Rounded(
-                                            RoundRect(
-                                                left = rect.left,
-                                                top = rect.top,
-                                                right = rect.right,
-                                                bottom = rect.bottom,
-                                                cornerRadius = CornerRadius(cornerPx, cornerPx)
-                                            )
-                                        )
-                                    }
+                                    shape = MorphRoundedClipShape(
+                                        left = rect.left,
+                                        top = rect.top,
+                                        right = rect.right,
+                                        bottom = rect.bottom,
+                                        cornerPx = cornerPx
+                                    )
                                 }
                             }
                             .drawBehind {
-                                val (rect, cornerPx) = computeMorphRectAndCorner()
-                                drawRoundRect(
-                                    color = morphBgColor,
-                                    topLeft = Offset(rect.left, rect.top),
-                                    size = Size(rect.width.coerceAtLeast(1f), rect.height.coerceAtLeast(1f)),
-                                    cornerRadius = CornerRadius(cornerPx, cornerPx)
-                                )
+                                val m = editorMorphAnim.value.coerceIn(0f, 1f)
+                                val g = (if (isEditorTarget) predictiveBackProgress else closingSwipeProgress).coerceIn(0f, 1f)
+                                if (m >= 0.999f && g <= 0.001f) {
+                                    drawRect(color = morphBgColor)
+                                } else {
+                                    val (rect, cornerPx) = computeMorphRectAndCorner()
+                                    drawRoundRect(
+                                        color = morphBgColor,
+                                        topLeft = Offset(rect.left, rect.top),
+                                        size = Size(rect.width.coerceAtLeast(1f), rect.height.coerceAtLeast(1f)),
+                                        cornerRadius = CornerRadius(cornerPx, cornerPx)
+                                    )
+                                }
                             }
                     ) {
                         Box(
@@ -623,6 +880,18 @@ private fun NotaVaultSessionHost(
                                         onToggleHybridTxt = { viewModel.setHybridReadableTxt(it) },
                                         onToggleAutoSync = { viewModel.setAutoSyncCloud(it) },
                                         onSelectThemeMode = { viewModel.setThemeMode(it) },
+                                        onSelectAppColorTheme = { viewModel.setAppColorTheme(it) },
+                                        onToggleFrostCoverEnabled = { viewModel.setFrostCoverEnabled(it) },
+                                        onSelectFrostCoverTheme = { viewModel.setFrostCoverTheme(it) },
+                                        onSetFrostTimeoutSeconds = { viewModel.setFrostTimeoutSeconds(it) },
+                                        onSetFrostAnimSpeedMs = { viewModel.setFrostAnimSpeedMs(it) },
+                                        onSetFrostIntensity = { viewModel.setFrostIntensity(it) },
+                                        onToggleFrostShowClock = { viewModel.setFrostShowClock(it) },
+                                        onToggleFrostShowSeconds = { viewModel.setFrostShowSeconds(it) },
+                                        onToggleFrostKeepScreenOn = { viewModel.setFrostKeepScreenOn(it) },
+                                        onPreviewFrostCover = { isFrostCoverVisible = true },
+                                        onTogglePrivacyScreenLock = { viewModel.setPrivacyScreenLock(it) },
+                                        onSetTtsSpeechRate = { viewModel.setTtsSpeechRate(it) },
                                         onConnectGoogleAccount = onSwitchToAuthScreen,
                                         onSignOut = {
                                             if (profile.isCloudSignedIn) {
@@ -643,6 +912,23 @@ private fun NotaVaultSessionHost(
                         }
                     }
                 }
+                }
+
+                // Layer 3: CapLensa Full-Screen Frost Cover & AMOLED Black Clock Overlay
+                FrostCoverOverlay(
+                    visible = isFrostCoverVisible,
+                    themeId = settings.frostCoverTheme,
+                    timeoutSeconds = settings.frostTimeoutSeconds,
+                    animSpeedMs = settings.frostAnimSpeedMs,
+                    intensity = settings.frostIntensity,
+                    showClock = settings.frostShowClock,
+                    showSeconds = settings.frostShowSeconds,
+                    onRevealFractionChanged = { frostRevealFraction = it },
+                    onDismissComplete = {
+                        isFrostCoverVisible = false
+                        activityTracker.setPointerPressed(false)
+                    }
+                )
             }
         }
     }

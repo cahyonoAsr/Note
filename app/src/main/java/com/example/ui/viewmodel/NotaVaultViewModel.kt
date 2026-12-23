@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -86,7 +87,28 @@ data class NotaVaultUiState(
     val isRecovering: Boolean = false,
     val pendingExportResult: ExportResult? = null,
     val snackbarMessage: String? = null,
-    val storedTxtCount: Int = 0
+    val storedTxtCount: Int = 0,
+    val hasLoadedLocalNotes: Boolean = false
+)
+
+/**
+ * Slim UI slice consumed exclusively by HomeScreen so keystrokes inside NoteEditorScreen
+ * never recompose the permanently mounted HomeScreen behind the editor.
+ */
+data class HomeUiSlice(
+    val selectedSection: NoteSection = NoteSection.NOTES,
+    val selectedFolderId: String? = null,
+    val searchQuery: String = "",
+    val smartSearchMatchedIds: List<String>? = null,
+    val smartSearchReasoning: String = "",
+    val isSmartSearching: Boolean = false,
+    val syncState: SyncState = SyncState.IDLE,
+    val needsPassphraseUnlock: Boolean = false,
+    val readerMessages: List<ReaderChatMessage> = emptyList(),
+    val isReaderThinking: Boolean = false,
+    val snackbarMessage: String? = null,
+    val storedTxtCount: Int = 0,
+    val hasLoadedLocalNotes: Boolean = false
 )
 
 class NotaVaultViewModel(
@@ -107,24 +129,64 @@ class NotaVaultViewModel(
     private val _uiState = MutableStateFlow(NotaVaultUiState())
     val uiState: StateFlow<NotaVaultUiState> = _uiState.asStateFlow()
 
+    val homeUiState: StateFlow<HomeUiSlice> = _uiState
+        .map { state ->
+            HomeUiSlice(
+                selectedSection = state.selectedSection,
+                selectedFolderId = state.selectedFolderId,
+                searchQuery = state.searchQuery,
+                smartSearchMatchedIds = state.smartSearchMatchedIds,
+                smartSearchReasoning = state.smartSearchReasoning,
+                isSmartSearching = state.isSmartSearching,
+                syncState = state.syncState,
+                needsPassphraseUnlock = state.needsPassphraseUnlock,
+                readerMessages = state.readerMessages,
+                isReaderThinking = state.isReaderThinking,
+                snackbarMessage = state.snackbarMessage,
+                storedTxtCount = state.storedTxtCount,
+                hasLoadedLocalNotes = state.hasLoadedLocalNotes
+            )
+        }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = HomeUiSlice()
+        )
+
+    /**
+     * Locks each existing note's visual sort timestamp the first time it is seen in this app session.
+     * Edited notes stay in their exact position while the app is open or merely in the background,
+     * and move to the very top only when the app is closed and reopened.
+     */
+    private val sessionSortTimestamps = HashMap<String, Long>()
+    private val sessionSortResetTick = MutableStateFlow(0)
+    @Volatile
+    private var pendingReorderOnClose = false
+
     val settings: StateFlow<VaultSettings> = preferences.observeSettings(currentUserId)
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            started = SharingStarted.Eagerly,
             initialValue = VaultSettings()
         )
 
     val folders: StateFlow<List<FolderItem>> = repository.observeLocalFolders(currentUserId)
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
 
     val allNotes: StateFlow<List<NoteItem>> = repository.observeLocalNotes(currentUserId)
+        .onEach {
+            if (!_uiState.value.hasLoadedLocalNotes) {
+                _uiState.update { state -> state.copy(hasLoadedLocalNotes = true) }
+            }
+        }
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
 
@@ -153,8 +215,16 @@ class NotaVaultViewModel(
     val visibleNotes: StateFlow<List<NoteItem>> = combine(
         allNotes,
         filterStateFlow,
-        settings
-    ) { notes, filter, prefs ->
+        settings,
+        sessionSortResetTick
+    ) { notes, filter, prefs, _ ->
+        val lockedTimestamps = synchronized(sessionSortTimestamps) {
+            notes.forEach { note ->
+                sessionSortTimestamps.putIfAbsent(note.id, note.updatedAtMillis)
+            }
+            HashMap(sessionSortTimestamps)
+        }
+
         val base = when (filter.selectedSection) {
             NoteSection.NOTES -> notes.filter { !it.archived && !it.trashed }
             NoteSection.REMINDERS -> notes.filter { !it.trashed && (it.reminderAtMillis > 0L || it.pinned) }
@@ -183,10 +253,12 @@ class NotaVaultViewModel(
             searched.sortedWith(
                 compareByDescending<NoteItem> { it.pinned }
                     .thenComparator { a, b ->
+                        val effectiveA = lockedTimestamps[a.id] ?: a.updatedAtMillis
+                        val effectiveB = lockedTimestamps[b.id] ?: b.updatedAtMillis
                         val cmp = if (prefs.sortByNewest) {
-                            b.createdAtMillis.compareTo(a.createdAtMillis)
+                            effectiveB.compareTo(effectiveA)
                         } else {
-                            a.createdAtMillis.compareTo(b.createdAtMillis)
+                            effectiveA.compareTo(effectiveB)
                         }
                         if (cmp != 0) cmp else a.id.compareTo(b.id)
                     }
@@ -196,7 +268,7 @@ class NotaVaultViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(
             scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            started = SharingStarted.Eagerly,
             initialValue = emptyList()
         )
 
@@ -229,8 +301,8 @@ class NotaVaultViewModel(
     }
 
     private fun bootstrapVault() {
+        // Prioritize instant vault key derivation on Dispatchers.Default while Room streams local notes immediately
         viewModelScope.launch {
-            refreshDownloadedLangPacks()
             if (!isCloudMode) {
                 repository.initializeVaultKey(currentUserId, displayName)
                 if (folders.value.isEmpty()) {
@@ -242,42 +314,47 @@ class NotaVaultViewModel(
                         syncErrorMessage = null
                     )
                 }
-                refreshTxtCounter()
-                return@launch
-            }
-
-            _uiState.update { it.copy(syncState = SyncState.SYNCING) }
-            val keyResult = repository.initializeVaultKey(currentUserId, displayName)
-            keyResult.onSuccess { matched ->
-                if (!matched) {
+            } else {
+                _uiState.update { it.copy(syncState = SyncState.SYNCING) }
+                val keyResult = repository.initializeVaultKey(currentUserId, displayName)
+                keyResult.onSuccess { matched ->
+                    if (!matched) {
+                        _uiState.update {
+                            it.copy(
+                                needsPassphraseUnlock = true,
+                                syncState = SyncState.IDLE
+                            )
+                        }
+                    } else {
+                        startCloudRealtimeSync()
+                    }
+                }.onFailure { err ->
+                    val isQuota = repository.isQuotaExhaustedError(err) || repository.isCloudQuotaExhausted()
+                    Log.w(TAG, "Vault init cloud fallback to offline encrypted mode", err)
                     _uiState.update {
                         it.copy(
-                            needsPassphraseUnlock = true,
-                            syncState = SyncState.IDLE
+                            syncState = SyncState.OFFLINE_LOCAL,
+                            syncErrorMessage = if (isQuota) {
+                                "Kuota harian database cloud habis. Mode offline terenkripsi aktif hingga kuota direset besok."
+                            } else {
+                                "Mode offline terenkripsi aktif (${err.localizedMessage ?: "cek koneksi"})."
+                            },
+                            snackbarMessage = if (isQuota && !hasNotifiedQuotaLimit) {
+                                hasNotifiedQuotaLimit = true
+                                "Kuota harian cloud penuh; catatan tetap tersimpan aman secara lokal & .txt."
+                            } else it.snackbarMessage
                         )
                     }
-                } else {
-                    startCloudRealtimeSync()
-                }
-            }.onFailure { err ->
-                val isQuota = repository.isQuotaExhaustedError(err) || repository.isCloudQuotaExhausted()
-                Log.w(TAG, "Vault init cloud fallback to offline encrypted mode", err)
-                _uiState.update {
-                    it.copy(
-                        syncState = SyncState.OFFLINE_LOCAL,
-                        syncErrorMessage = if (isQuota) {
-                            "Kuota harian database cloud habis. Mode offline terenkripsi aktif hingga kuota direset besok."
-                        } else {
-                            "Mode offline terenkripsi aktif (${err.localizedMessage ?: "cek koneksi"})."
-                        },
-                        snackbarMessage = if (isQuota && !hasNotifiedQuotaLimit) {
-                            hasNotifiedQuotaLimit = true
-                            "Kuota harian cloud penuh; catatan tetap tersimpan aman secara lokal & .txt."
-                        } else it.snackbarMessage
-                    )
                 }
             }
+        }
+
+        // Defer non-critical maintenance (disk scan, ML Kit model check, stale temp cleanup) after first frames render
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(650L)
             refreshTxtCounter()
+            refreshDownloadedLangPacks()
+            runCatching { repository.performBackgroundHealthMaintenance() }
         }
     }
 
@@ -357,11 +434,12 @@ class NotaVaultViewModel(
                         folders = folderMap,
                         hybridReadableTxt = settings.value.hybridReadableTxt
                     )
+                    val txtCount = repository.countLocalTxtFilesAsync()
                     _uiState.update {
                         it.copy(
                             syncState = SyncState.SYNCED,
                             syncErrorMessage = null,
-                            storedTxtCount = repository.countLocalTxtFiles()
+                            storedTxtCount = txtCount
                         )
                     }
                 }
@@ -444,11 +522,9 @@ class NotaVaultViewModel(
 
     fun openScreen(screen: ActiveScreen) {
         _uiState.update {
-            it.copy(
-                activeScreen = screen,
-                storedTxtCount = repository.countLocalTxtFiles()
-            )
+            it.copy(activeScreen = screen)
         }
+        refreshTxtCounter()
     }
 
     fun navigateBackToHome() {
@@ -467,6 +543,10 @@ class NotaVaultViewModel(
 
     fun openNoteForEditing(note: NoteItem) {
         openedNoteSnapshot = note
+        // Guarantee the note's original session timestamp stays locked so editing never shifts its card slot
+        synchronized(sessionSortTimestamps) {
+            sessionSortTimestamps.putIfAbsent(note.id, note.updatedAtMillis)
+        }
         _uiState.update {
             it.copy(
                 activeScreen = ActiveScreen.Editor,
@@ -474,6 +554,31 @@ class NotaVaultViewModel(
                 aiTaskState = AiTaskState.Idle,
                 readerMessages = emptyList()
             )
+        }
+    }
+
+    /**
+     * Marks that the user is explicitly closing the app (e.g. pressing Back on Home).
+     * The locked session order resets only once the Activity stops/destroys so edited notes
+     * never jump while visible and appear at the top on the next app launch.
+     */
+    fun onAppClosing() {
+        pendingReorderOnClose = true
+    }
+
+    /**
+     * Called on ON_STOP: flushes any active draft to disk.
+     * Does NOT reorder notes when merely going to background — only resets the session sort lock
+     * when the app is actually closing (isFinishing or explicit Back exit from Home).
+     */
+    fun onActivityStopped(isFinishing: Boolean) {
+        flushEditingNoteOnBackground()
+        if (isFinishing || pendingReorderOnClose) {
+            pendingReorderOnClose = false
+            synchronized(sessionSortTimestamps) {
+                sessionSortTimestamps.clear()
+            }
+            sessionSortResetTick.update { it + 1 }
         }
     }
 
@@ -635,22 +740,24 @@ class NotaVaultViewModel(
             syncToCloud = shouldCloudSync
         )
         result.onSuccess { saved ->
+            val txtCount = repository.countLocalTxtFilesAsync()
             _uiState.update { state ->
                 state.copy(
                     syncState = if (shouldCloudSync && saved.syncedToCloud) SyncState.SYNCED else SyncState.OFFLINE_LOCAL,
-                    storedTxtCount = repository.countLocalTxtFiles(),
+                    storedTxtCount = txtCount,
                     snackbarMessage = null
                 )
             }
         }.onFailure { err ->
             val isQuota = repository.isQuotaExhaustedError(err) || repository.isCloudQuotaExhausted()
+            val txtCount = repository.countLocalTxtFilesAsync()
             _uiState.update { state ->
                 state.copy(
                     syncState = SyncState.OFFLINE_LOCAL,
                     syncErrorMessage = if (isQuota) {
                         "Kuota harian database cloud habis. Mode offline terenkripsi aktif hingga kuota direset besok."
                     } else state.syncErrorMessage,
-                    storedTxtCount = repository.countLocalTxtFiles(),
+                    storedTxtCount = txtCount,
                     snackbarMessage = if (isQuota && !hasNotifiedQuotaLimit) {
                         hasNotifiedQuotaLimit = true
                         "Kuota harian cloud penuh; catatan disimpan terenkripsi lokal & .txt."
@@ -1402,7 +1509,7 @@ class NotaVaultViewModel(
         }
         viewModelScope.launch {
             val folderMap = folders.value.associateBy { it.id }
-            exportManager.exportNotes(active, folderMap, format, "NotaVault_Semua_Catatan")
+            exportManager.exportNotes(active, folderMap, format, "CatatanAI_Semua_Catatan")
                 .onSuccess { res ->
                     _uiState.update {
                         it.copy(
@@ -1435,11 +1542,12 @@ class NotaVaultViewModel(
                 syncToCloud = prefs.autoSyncCloud
             )
             val totalRestored = report.recoveredFromTxt + report.recoveredFromJournal
+            val txtCount = repository.countLocalTxtFilesAsync()
             _uiState.update {
                 it.copy(
                     isRecovering = false,
                     lastRecoveryReport = report,
-                    storedTxtCount = repository.countLocalTxtFiles(),
+                    storedTxtCount = txtCount,
                     snackbarMessage = if (totalRestored > 0) {
                         "Pemulihan otomatis berhasil mengembalikan $totalRestored catatan!"
                     } else {
@@ -1453,8 +1561,26 @@ class NotaVaultViewModel(
     // --- PREFERENCES ---
 
     fun toggleGridView() = viewModelScope.launch { preferences.toggleGridView() }
-    fun toggleSortOrder() = viewModelScope.launch { preferences.toggleSortOrder() }
+    fun toggleSortOrder() = viewModelScope.launch {
+        val nextNewest = !settings.value.sortByNewest
+        preferences.toggleSortOrder()
+        _uiState.update {
+            it.copy(
+                snackbarMessage = if (nextNewest) "Urutan: Terbaru di atas" else "Urutan: Terlama di atas"
+            )
+        }
+    }
     fun setThemeMode(mode: Int) = viewModelScope.launch { preferences.setThemeMode(mode) }
+    fun setAppColorTheme(themeId: Int) = viewModelScope.launch { preferences.setAppColorTheme(themeId) }
+    fun setFrostCoverEnabled(enabled: Boolean) = viewModelScope.launch { preferences.setFrostCoverEnabled(enabled) }
+    fun setFrostCoverTheme(themeId: Int) = viewModelScope.launch { preferences.setFrostCoverTheme(themeId) }
+    fun setFrostTimeoutSeconds(seconds: Int) = viewModelScope.launch { preferences.setFrostTimeoutSeconds(seconds) }
+    fun setFrostAnimSpeedMs(durationMs: Int) = viewModelScope.launch { preferences.setFrostAnimSpeedMs(durationMs) }
+    fun setFrostIntensity(intensity: Float) = viewModelScope.launch { preferences.setFrostIntensity(intensity) }
+    fun setFrostShowClock(show: Boolean) = viewModelScope.launch { preferences.setFrostShowClock(show) }
+    fun setFrostShowSeconds(show: Boolean) = viewModelScope.launch { preferences.setFrostShowSeconds(show) }
+    fun setFrostKeepScreenOn(keepOn: Boolean) = viewModelScope.launch { preferences.setFrostKeepScreenOn(keepOn) }
+    fun setPrivacyScreenLock(enabled: Boolean) = viewModelScope.launch { preferences.setPrivacyScreenLock(enabled) }
     fun setHybridReadableTxt(enabled: Boolean) = viewModelScope.launch { preferences.setHybridReadableTxt(enabled) }
     fun setAutoSyncCloud(enabled: Boolean) = viewModelScope.launch { preferences.setAutoSyncCloud(enabled) }
     fun setOfflineAiOnly(enabled: Boolean) = viewModelScope.launch { preferences.setOfflineAiOnly(enabled) }
@@ -1471,7 +1597,10 @@ class NotaVaultViewModel(
     }
 
     private fun refreshTxtCounter() {
-        _uiState.update { it.copy(storedTxtCount = repository.countLocalTxtFiles()) }
+        viewModelScope.launch {
+            val count = repository.countLocalTxtFilesAsync()
+            _uiState.update { it.copy(storedTxtCount = count) }
+        }
     }
 
     override fun onCleared() {
