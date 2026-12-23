@@ -48,8 +48,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Prepare .env, google-services, debug keystore, and gradlew permissions
+        id: prepare_env
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
@@ -60,15 +62,23 @@ jobs:
             echo "Restored app/google-services.json from GitHub Secret ($(wc -c < app/google-services.json) bytes)."
           fi
 
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
-            else
-              keytool -genkeypair -v -keystore debug.keystore \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          if [ -f debug.keystore ]; then
+            echo "debug_keystore_source=repo-keystore" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+            echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 GitHub Secret."
+            echo "debug_keystore_source=secret-debug-keystore" >> "$GITHUB_OUTPUT"
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from repository debug.keystore.base64."
+            echo "debug_keystore_source=repo-base64-keystore" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "WARNING: debug.keystore.base64 not in repo and DEBUG_KEYSTORE_BASE64 secret not set; generated ephemeral keystore."
+            echo "debug_keystore_source=ephemeral-random" >> "$GITHUB_OUTPUT"
           fi
 
           chmod +x ./gradlew
@@ -100,25 +110,39 @@ jobs:
 
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            ACTIVE_PASS="$STORE_PASSWORD"
             echo "STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
             echo "signing_mode=production" >> "$GITHUB_OUTPUT"
-          elif [ -f debug.keystore ]; then
+          elif [ -f debug.keystore ] && [ "${{ steps.prepare_env.outputs.debug_keystore_source }}" != "ephemeral-random" ]; then
             cp debug.keystore "$KEYSTORE_FILE"
             keytool -changealias -keystore "$KEYSTORE_FILE" \
               -storepass android -alias androiddebugkey -destalias upload -keypass android
+            ACTIVE_PASS="android"
             echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "signing_mode=firebase-registered-sha1" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=firebase-registered-sha1 (${{ steps.prepare_env.outputs.debug_keystore_source }})" >> "$GITHUB_OUTPUT"
           else
             CI_PASS="catatanai-ci-r8-sign"
             keytool -genkeypair -v -keystore "$KEYSTORE_FILE" \
               -storepass "$CI_PASS" -alias upload -keypass "$CI_PASS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=CatatanAI CI,O=CatatanAI,C=ID"
+            ACTIVE_PASS="$CI_PASS"
             echo "STORE_PASSWORD=${CI_PASS}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${CI_PASS}" >> "$GITHUB_ENV"
-            echo "signing_mode=ci-ephemeral" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=ci-ephemeral (SHA-1 unregistered)" >> "$GITHUB_OUTPUT"
+          fi
+
+          SHA1_COLON=$(keytool -list -v -keystore "$KEYSTORE_FILE" -storepass "$ACTIVE_PASS" -alias upload 2>/dev/null | grep -m1 'SHA1:' | sed 's/.*SHA1:[[:space:]]*//')
+          SHA1_HEX=$(printf '%s' "$SHA1_COLON" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          echo "signing_sha1=${SHA1_COLON}" >> "$GITHUB_OUTPUT"
+          if [ -s app/google-services.json ] && [ -n "$SHA1_HEX" ] && grep -qi "$SHA1_HEX" app/google-services.json; then
+            echo "sha1_match=MATCHED (Google Sign-In Ready)" >> "$GITHUB_OUTPUT"
+          elif [ -s app/google-services.json ]; then
+            echo "sha1_match=MISMATCH (Add DEBUG_KEYSTORE_BASE64 secret or register SHA-1 in Firebase)" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha1_match=UNKNOWN (google-services.json missing)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build R8 Release APK & AAB (isMinifyEnabled + isShrinkResources)
@@ -159,6 +183,8 @@ jobs:
             echo "- **R8 Minification & Resource Shrinking**: Enabled"
             echo "- **Google Services**: ${GS_STATUS}"
             echo "- **Signing Mode**: \`${{ steps.prepare_keystore.outputs.signing_mode }}\`"
+            echo "- **Release SHA-1**: \`${{ steps.prepare_keystore.outputs.signing_sha1 }}\`"
+            echo "- **Firebase SHA-1 Check**: ${{ steps.prepare_keystore.outputs.sha1_match }}"
             echo "- **Release APK (R8) Size**: \`${APK_SIZE}\`"
             echo "- **Release AAB (R8) Size**: \`${AAB_SIZE}\`"
           } >> "$GITHUB_STEP_SUMMARY"

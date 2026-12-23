@@ -25,9 +25,10 @@
 -keep class com.google.firebase.appcheck.** { *; }
 -keep class com.google.firebase.ai.** { *; }
 
-# Keep AndroidX Credentials & Google ID reflection hooks
+# Keep AndroidX Credentials, Google ID, & Play Services Identity reflection hooks
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
+-keep class com.google.android.gms.auth.api.identity.** { *; }
 
 # Keep ML Kit OCR & Translation entry points
 -keep class com.google.mlkit.** { *; }
