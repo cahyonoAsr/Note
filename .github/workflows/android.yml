@@ -56,13 +56,13 @@ jobs:
           fi
 
           if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Restored app/google-services.json from GitHub Secret."
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json
+            echo "Restored app/google-services.json from GitHub Secret ($(wc -c < app/google-services.json) bytes)."
           fi
 
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
             else
               keytool -genkeypair -v -keystore debug.keystore \
                 -storepass android -alias androiddebugkey -keypass android \
@@ -99,10 +99,17 @@ jobs:
           echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
 
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
             echo "STORE_PASSWORD=${STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
             echo "signing_mode=production" >> "$GITHUB_OUTPUT"
+          elif [ -f debug.keystore ]; then
+            cp debug.keystore "$KEYSTORE_FILE"
+            keytool -changealias -keystore "$KEYSTORE_FILE" \
+              -storepass android -alias androiddebugkey -destalias upload -keypass android
+            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "signing_mode=firebase-registered-sha1" >> "$GITHUB_OUTPUT"
           else
             CI_PASS="catatanai-ci-r8-sign"
             keytool -genkeypair -v -keystore "$KEYSTORE_FILE" \
@@ -146,9 +153,11 @@ jobs:
         run: |
           APK_SIZE=$(du -h app/build/outputs/apk/release/*.apk | cut -f1 | head -n 1)
           AAB_SIZE=$(du -h app/build/outputs/bundle/release/*.aab | cut -f1 | head -n 1)
+          GS_STATUS=$([ -s app/google-services.json ] && echo "Present (Google Sign-In & Cloud Sync enabled)" || echo "Missing (Offline Mode only)")
           {
             echo "### CatatanAI R8 Release Build Summary"
             echo "- **R8 Minification & Resource Shrinking**: Enabled"
+            echo "- **Google Services**: ${GS_STATUS}"
             echo "- **Signing Mode**: \`${{ steps.prepare_keystore.outputs.signing_mode }}\`"
             echo "- **Release APK (R8) Size**: \`${APK_SIZE}\`"
             echo "- **Release AAB (R8) Size**: \`${AAB_SIZE}\`"
