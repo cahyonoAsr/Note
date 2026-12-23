@@ -262,14 +262,19 @@ private fun NotaVaultAppRoot(
     val offlineLocalSession by preferences.observeOfflineLocalSession()
         .collectAsStateWithLifecycle(initialValue = false)
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
+    var currentUser by remember { mutableStateOf(firebaseAuth?.currentUser) }
 
-    DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
+    DisposableEffect(firebaseAuth) {
+        if (firebaseAuth == null) {
+            onDispose { }
+        } else {
+            val listener = FirebaseAuth.AuthStateListener { auth ->
+                currentUser = auth.currentUser
+            }
+            firebaseAuth.addAuthStateListener(listener)
+            onDispose { firebaseAuth.removeAuthStateListener(listener) }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
     }
 
     val activeProfile: VaultUserProfile? = when {
@@ -311,7 +316,7 @@ private fun NotaVaultAppRoot(
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AuthScreen(
                         onAuthSuccess = {
-                            currentUser = Firebase.auth.currentUser
+                            currentUser = firebaseAuth?.currentUser
                             scope.launch { preferences.setOfflineLocalSession(false) }
                         },
                         onContinueOffline = {
@@ -327,7 +332,7 @@ private fun NotaVaultAppRoot(
                     activityTracker = activityTracker,
                     onSwitchToAuthScreen = {
                         scope.launch { preferences.setOfflineLocalSession(false) }
-                        currentUser = Firebase.auth.currentUser
+                        currentUser = firebaseAuth?.currentUser
                     },
                     onSignedOut = {
                         NotaVaultRepository.clearAllStaticCaches()
