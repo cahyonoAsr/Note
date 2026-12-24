@@ -1,45 +1,63 @@
-# Preserve Kotlin/Java metadata, generic signatures, and stack-trace line numbers for R8 deobfuscation
--keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,SourceFile,LineNumberTable
+# ==============================================================================
+# CatatanAI — Advanced R8 Optimization, Shrinking & Obfuscation Rules
+# ==============================================================================
+
+# 1. Aggressive R8 optimization & compact package obfuscation
+-repackageclasses 'o'
+-allowaccessmodification
+-mergeinterfacesaggressively
+
+# 2. Preserve minimal attributes required for Kotlin/Compose, generic types, and R8 deobfuscation
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
-# Preserve Kotlin metadata required by Room, Firebase AI Logic, and Compose reflection hooks
--keep class kotlin.Metadata { *; }
-
-# Preserve @Keep classes and members (e.g., Firestore data models)
+# 3. Preserve @Keep classes/members (Firestore DTOs and explicit reflection entry points)
 -keep class androidx.annotation.Keep
 -keep @androidx.annotation.Keep class * { *; }
 -keepclassmembers class * {
     @androidx.annotation.Keep *;
 }
 
-# Preserve Firestore PropertyName-annotated fields/methods and model classes used by toObject()/toObjects()
+# 4. Preserve Firestore annotated fields/models (tightened to annotated DTOs only, not UI models)
 -keepclassmembers class * {
     @com.google.firebase.firestore.PropertyName *;
+    @com.google.firebase.firestore.DocumentId *;
+    @com.google.firebase.firestore.ServerTimestamp *;
 }
--keep class com.example.data.model.** { *; }
+-keep @com.google.firebase.firestore.IgnoreExtraProperties class * {
+    <init>(...);
+    <fields>;
+    <methods>;
+}
 
-# Preserve Room entities, DAOs, and generated database implementations
--keep class com.example.data.local.** { *; }
+# 5. Preserve Room Database generated implementations & entities (tightened from wildcard package keep)
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
 
-# Preserve Firebase App Check & AI Logic provider factories
--keep class com.google.firebase.appcheck.** { *; }
--keep class com.google.firebase.ai.** { *; }
-
-# Keep AndroidX Credentials, Google ID, & Play Services Identity reflection hooks
--keep class androidx.credentials.** { *; }
+# 6. Preserve Credential Manager & Google Sign-In reflection hooks required on Play Services
+-keep class androidx.credentials.playservices.CredentialProviderPlayServicesImpl { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 -keep class com.google.android.gms.auth.api.identity.** { *; }
 
-# Keep ML Kit OCR & Translation entry points
--keep class com.google.mlkit.** { *; }
+# 7. Preserve Firebase App Check provider factories invoked dynamically
+-keep class com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory { *; }
+-keep class com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory { *; }
 
-# Strip verbose debug logs in R8 release builds (keep Log.w and Log.e for diagnostics)
+# 8. Strip non-critical verbose/debug/info logs in R8 release builds (keep Log.w and Log.e)
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
+    public static int i(...);
 }
 
-# Silence harmless optional compile-time annotation warnings during R8 shrinking
+# 9. Strip Kotlin parameter-name null-check string allocations for smaller DEX bytecode
+-assumenosideeffects class kotlin.jvm.internal.Intrinsics {
+    public static void checkParameterIsNotNull(java.lang.Object, java.lang.String);
+    public static void checkNotNullParameter(java.lang.Object, java.lang.String);
+}
+
+# 10. Silence harmless optional compile-time annotation warnings during R8 shrinking
 -dontwarn javax.annotation.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn org.conscrypt.**

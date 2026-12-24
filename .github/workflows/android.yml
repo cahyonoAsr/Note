@@ -145,17 +145,27 @@ jobs:
             echo "sha1_match=UNKNOWN (google-services.json missing)" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build R8 Release APK & AAB (isMinifyEnabled + isShrinkResources)
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon --stacktrace
+      - name: Build Advanced R8 Release APKs (ABI Splits)
+        run: ./gradlew :app:assembleRelease -PenableAbiSplits=true --no-daemon --stacktrace
+
+      - name: Build Advanced R8 Release AAB (Play Store Bundle)
+        run: ./gradlew :app:bundleRelease --no-daemon --stacktrace
 
       - name: Clean up temporary keystore
         if: always()
         run: rm -f "${KEYSTORE_PATH}"
 
-      - name: Upload R8 Release APK
+      - name: Upload R8 Release APK (arm64-v8a — HP Modern, Ukuran Terkecil)
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-release-r8-apk
+          name: CatatanAI-release-r8-arm64-apk
+          path: app/build/outputs/apk/release/*arm64-v8a*.apk
+          if-no-files-found: error
+
+      - name: Upload All R8 Release APKs (arm64-v8a & armeabi-v7a)
+        uses: actions/upload-artifact@v7
+        with:
+          name: CatatanAI-release-r8-all-apks
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
@@ -175,16 +185,18 @@ jobs:
 
       - name: Write R8 Build Summary
         run: |
-          APK_SIZE=$(du -h app/build/outputs/apk/release/*.apk | cut -f1 | head -n 1)
-          AAB_SIZE=$(du -h app/build/outputs/bundle/release/*.aab | cut -f1 | head -n 1)
+          ARM64_SIZE=$(du -h app/build/outputs/apk/release/*arm64-v8a*.apk 2>/dev/null | cut -f1 | head -n 1 || echo "N/A")
+          ARMV7_SIZE=$(du -h app/build/outputs/apk/release/*armeabi-v7a*.apk 2>/dev/null | cut -f1 | head -n 1 || echo "N/A")
+          AAB_SIZE=$(du -h app/build/outputs/bundle/release/*.aab 2>/dev/null | cut -f1 | head -n 1 || echo "N/A")
           GS_STATUS=$([ -s app/google-services.json ] && echo "Present (Google Sign-In & Cloud Sync enabled)" || echo "Missing (Offline Mode only)")
           {
-            echo "### CatatanAI R8 Release Build Summary"
-            echo "- **R8 Minification & Resource Shrinking**: Enabled"
+            echo "### CatatanAI Advanced R8 Release Build Summary"
+            echo "- **R8 Mode**: Full Mode + Optimized Resource Shrinking + Repackage Obfuscation + ABI Splits"
             echo "- **Google Services**: ${GS_STATUS}"
             echo "- **Signing Mode**: \`${{ steps.prepare_keystore.outputs.signing_mode }}\`"
             echo "- **Release SHA-1**: \`${{ steps.prepare_keystore.outputs.signing_sha1 }}\`"
             echo "- **Firebase SHA-1 Check**: ${{ steps.prepare_keystore.outputs.sha1_match }}"
-            echo "- **Release APK (R8) Size**: \`${APK_SIZE}\`"
-            echo "- **Release AAB (R8) Size**: \`${AAB_SIZE}\`"
+            echo "- **Release APK (arm64-v8a — HP Modern)**: \`${ARM64_SIZE}\`"
+            echo "- **Release APK (armeabi-v7a — HP 32-bit)**: \`${ARMV7_SIZE}\`"
+            echo "- **Release AAB (Play Store)**: \`${AAB_SIZE}\`"
           } >> "$GITHUB_STEP_SUMMARY"
