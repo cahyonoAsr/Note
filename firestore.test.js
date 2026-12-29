@@ -151,6 +151,21 @@ test("Super Admin (saputragadel@gmail.com) has immediate vault & allowlist manag
       .set(validNotePayload(ADMIN_UID))
   );
 
+  // Super Admin auto-bootstrap of own /allowed_users entry succeeds and cannot be deleted
+  const ownerGrant = adminDb.collection("allowed_users").doc(ADMIN_EMAIL);
+  await assertSucceeds(
+    ownerGrant.set(
+      validGrantPayload(ADMIN_EMAIL, {
+        displayName: "Pemilik Utama",
+        uid: ADMIN_UID,
+        status: "APPROVED",
+        note: "Pemilik Utama (Admin Tetap)",
+        grantedBy: ADMIN_EMAIL,
+      })
+    )
+  );
+  await assertFails(ownerGrant.delete());
+
   // Super Admin can pre-approve, list, revoke, and delete another Google account
   const aliceGrant = adminDb.collection("allowed_users").doc(ALICE_EMAIL);
   await assertSucceeds(aliceGrant.set(validGrantPayload(ALICE_EMAIL)));

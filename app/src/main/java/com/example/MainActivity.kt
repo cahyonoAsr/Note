@@ -414,6 +414,15 @@ private fun NotaVaultSessionHost(
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
+    LaunchedEffect(isOwnerAdmin, profile.uid, accessRepo) {
+        if (isOwnerAdmin && accessRepo != null) {
+            accessRepo.ensureOwnerRegistryBootstrapped(
+                uid = profile.uid,
+                displayName = profile.displayName
+            )
+        }
+    }
+
     val adminGrantsFlow = remember(isOwnerAdmin, accessRepo) {
         if (isOwnerAdmin && accessRepo != null) {
             accessRepo.observeAllGrants()
@@ -422,11 +431,14 @@ private fun NotaVaultSessionHost(
         }
     }
     val adminGrants by adminGrantsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
-    val pendingRequestsCount = remember(adminGrants) {
-        adminGrants.count { it.resolvedStatus() == AccessGrantStatus.PENDING }
+    val managedGrants = remember(adminGrants) {
+        adminGrants.filterNot { AccessControlRepository.isOwnerAdmin(it.email) }
     }
-    val approvedUsersCount = remember(adminGrants) {
-        adminGrants.count { it.resolvedStatus() == AccessGrantStatus.APPROVED }
+    val pendingRequestsCount = remember(managedGrants) {
+        managedGrants.count { it.resolvedStatus() == AccessGrantStatus.PENDING }
+    }
+    val approvedUsersCount = remember(managedGrants) {
+        managedGrants.count { it.resolvedStatus() == AccessGrantStatus.APPROVED }
     }
 
     val viewModel: NotaVaultViewModel = viewModel(
@@ -1004,7 +1016,7 @@ private fun NotaVaultSessionHost(
                                 ActiveScreen.AdminAccess -> {
                                     if (isOwnerAdmin && accessRepo != null) {
                                         AdminAccessScreen(
-                                            grants = adminGrants,
+                                            grants = managedGrants,
                                             onBack = { viewModel.openScreen(ActiveScreen.Settings) },
                                             onGrantOrUpdate = { email, status, name, note ->
                                                 accessRepo.setUserAccessStatus(

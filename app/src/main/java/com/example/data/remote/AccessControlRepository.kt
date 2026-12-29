@@ -12,6 +12,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -130,10 +131,14 @@ class AccessControlRepository(
                     if (root is Exception) {
                         handleFirestoreError(root, OperationType.GET, path)
                     }
-                    val message = when (firestoreError?.code) {
-                        FirebaseFirestoreException.Code.UNAVAILABLE ->
+                    val message = when {
+                        firestoreError?.code == FirebaseFirestoreException.Code.UNAVAILABLE ->
                             "Tidak ada koneksi internet untuk memverifikasi izin akses."
-                        FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+                        firestoreError?.code == FirebaseFirestoreException.Code.NOT_FOUND &&
+                            firestoreError.message?.contains("database", ignoreCase = true) == true &&
+                            firestoreError.message?.contains("does not exist", ignoreCase = true) == true ->
+                            "Instance database Firebase belum tersedia. Buat ulang database di Firebase Console dengan ID yang sama agar aplikasi dapat mengisi struktur otomatis."
+                        firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ->
                             "Akses belum diizinkan oleh admin ($OWNER_ADMIN_EMAIL)."
                         else -> root.localizedMessage ?: "Gagal memeriksa status izin akses."
                     }
@@ -255,6 +260,43 @@ class AccessControlRepository(
                 docRef.set(payload).await()
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Ensures the owner record `/allowed_users/saputragadel@gmail.com` exists whenever the
+     * super admin signs in. If the Firestore database contents were cleared to start fresh,
+     * this automatically recreates the `allowed_users` collection with the exact same schema.
+     */
+    suspend fun ensureOwnerRegistryBootstrapped(
+        uid: String,
+        displayName: String
+    ): Result<Boolean> {
+        val path = "$COLLECTION_ALLOWED_USERS/$OWNER_ADMIN_EMAIL"
+        return try {
+            require(uid.isNotBlank() && uid.length <= 128) { "UID admin tidak valid." }
+            val docRef = db.collection(COLLECTION_ALLOWED_USERS).document(OWNER_ADMIN_EMAIL)
+            val snap = docRef.get(Source.SERVER).await()
+            if (snap.exists()) {
+                return Result.success(false)
+            }
+            val payload = mapOf(
+                "email" to OWNER_ADMIN_EMAIL,
+                "displayName" to displayName.trim().ifBlank { "Pemilik Utama" }.take(120),
+                "uid" to uid.trim().take(128),
+                "status" to AccessGrantStatus.APPROVED.name,
+                "note" to "Pemilik Utama (Admin Tetap)",
+                "grantedBy" to OWNER_ADMIN_EMAIL,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

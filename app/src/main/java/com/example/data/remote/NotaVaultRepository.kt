@@ -102,6 +102,26 @@ class NotaVaultRepository(
         }
     }
 
+    fun isDatabaseMissingError(error: Throwable?): Boolean {
+        if (error == null) return false
+        return generateSequence(error) { it.cause }.any { cause ->
+            val msg = cause.message.orEmpty()
+            cause is FirebaseFirestoreException &&
+                cause.code == FirebaseFirestoreException.Code.NOT_FOUND &&
+                msg.contains("database", ignoreCase = true) &&
+                msg.contains("does not exist", ignoreCase = true)
+        }
+    }
+
+    @Volatile
+    private var lastCloudProfileAutoCreated: Boolean = false
+
+    fun consumeCloudProfileAutoCreatedFlag(): Boolean {
+        val value = lastCloudProfileAutoCreated
+        lastCloudProfileAutoCreated = false
+        return value
+    }
+
     fun isCloudSignedInFor(userId: String): Boolean {
         return userId != LOCAL_OFFLINE_USER_ID && auth.currentUser?.uid == userId
     }
@@ -118,7 +138,7 @@ class NotaVaultRepository(
      */
     suspend fun initializeVaultKey(userId: String, displayName: String): Result<Boolean> =
         withContext(Dispatchers.Default) {
-            if (!isCloudSignedInFor(userId) || preferences.isVaultProfileSynced(userId)) {
+            if (!isCloudSignedInFor(userId)) {
                 val localSalt = preferences.getOrCreateLocalSalt(userId)
                 activeVaultSalt = localSalt
                 val savedPass = preferences.getCustomPassphrase(userId)
@@ -142,11 +162,22 @@ class NotaVaultRepository(
 
                 val savedPassphrase = preferences.getCustomPassphrase(userId)
                 val userDocRef = db.collection("users").document(userId)
-                val cachedProfileSnap = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
-                val profileSnap = if (cachedProfileSnap != null && cachedProfileSnap.exists()) {
-                    cachedProfileSnap
-                } else {
-                    userDocRef.get().await()
+
+                // Always verify existence against the server once per session so that
+                // if the Firestore database contents were cleared, /users/{userId} is recreated
+                // automatically instead of staying stuck on a stale local cache entry.
+                val profileSnap = try {
+                    userDocRef.get(Source.SERVER).await()
+                } catch (serverErr: Exception) {
+                    if (serverErr is CancellationException) throw serverErr
+                    if (isDatabaseMissingError(serverErr)) throw serverErr
+                    if (isQuotaExhaustedError(serverErr)) throw serverErr
+                    val cached = runCatching { userDocRef.get(Source.CACHE).await() }.getOrNull()
+                    if (cached != null && cached.exists()) {
+                        cached
+                    } else {
+                        throw serverErr
+                    }
                 }
 
                 if (profileSnap.exists()) {
@@ -169,23 +200,38 @@ class NotaVaultRepository(
                     Result.success(matches)
                 } else {
                     currentOp = OperationType.CREATE
-                    val salt = preferences.getOrCreateLocalSalt(userId)
+                    preferences.setVaultProfileSynced(userId, false)
+
+                    val hasLocalNotes = runCatching {
+                        localDb.noteDao().getAllNotesSnapshot(userId).isNotEmpty()
+                    }.getOrDefault(false)
+                    val salt = if (hasLocalNotes) {
+                        preferences.getOrCreateLocalSalt(userId)
+                    } else {
+                        CryptoEngine.generateSaltBase64().also { preferences.saveLocalSalt(userId, it) }
+                    }
                     activeVaultSalt = salt
-                    val key = CryptoEngine.deriveE2eeKey(userId, savedPassphrase, salt)
+                    val passphraseToUse = if (hasLocalNotes) savedPassphrase else ""
+                    if (!hasLocalNotes && savedPassphrase.isNotEmpty()) {
+                        preferences.saveCustomPassphrase(userId, "")
+                    }
+                    val key = CryptoEngine.deriveE2eeKey(userId, passphraseToUse, salt)
                     activeE2eeKey = key
 
                     val token = CryptoEngine.createKeyCheckToken(key)
                     val payload = mapOf(
                         "userId" to userId,
-                        "displayName" to displayName.take(120),
+                        "displayName" to displayName.trim().take(120),
                         "vaultSalt" to salt,
                         "keyCheckToken" to token,
                         "encryptionVersion" to 1L,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                    db.collection("users").document(userId).set(payload).await()
+                    userDocRef.set(payload).await()
                     preferences.setVaultProfileSynced(userId, true)
+                    lastCloudProfileAutoCreated = true
+                    Log.i(TAG, "Auto-created fresh Firestore vault profile schema at $docPath")
                     Result.success(true)
                 }
             } catch (e: CancellationException) {
@@ -263,14 +309,31 @@ class NotaVaultRepository(
                 if (cloudEnabled) {
                     val uid = requireUserId()
                     check(uid == userId) { "UID pengguna tidak cocok." }
-                    db.collection("users").document(userId).update(
-                        mapOf(
-                            "vaultSalt" to newSalt,
-                            "keyCheckToken" to newCheckToken,
-                            "encryptionVersion" to 1L,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+                    val userDocRef = db.collection("users").document(userId)
+                    val updatePayload = mapOf(
+                        "vaultSalt" to newSalt,
+                        "keyCheckToken" to newCheckToken,
+                        "encryptionVersion" to 1L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    try {
+                        userDocRef.update(updatePayload).await()
+                    } catch (notFoundOrOther: FirebaseFirestoreException) {
+                        if (notFoundOrOther.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                            val fallbackName = auth.currentUser?.displayName
+                                ?: auth.currentUser?.email
+                                ?: "Pengguna CatatanAI"
+                            userDocRef.set(
+                                updatePayload + mapOf(
+                                    "userId" to userId,
+                                    "displayName" to fallbackName.trim().take(120),
+                                    "createdAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        } else {
+                            throw notFoundOrOther
+                        }
+                    }
                     preferences.setVaultProfileSynced(userId, true)
                 }
 

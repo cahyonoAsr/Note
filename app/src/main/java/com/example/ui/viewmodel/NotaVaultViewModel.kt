@@ -327,23 +327,39 @@ class NotaVaultViewModel(
                             )
                         }
                     } else {
+                        if (repository.consumeCloudProfileAutoCreatedFlag()) {
+                            _uiState.update {
+                                it.copy(
+                                    snackbarMessage = "Struktur database cloud baru telah dibuat otomatis."
+                                )
+                            }
+                        }
                         startCloudRealtimeSync()
                     }
                 }.onFailure { err ->
                     val isQuota = repository.isQuotaExhaustedError(err) || repository.isCloudQuotaExhausted()
+                    val isDbMissing = repository.isDatabaseMissingError(err)
                     Log.w(TAG, "Vault init cloud fallback to offline encrypted mode", err)
                     _uiState.update {
                         it.copy(
                             syncState = SyncState.OFFLINE_LOCAL,
-                            syncErrorMessage = if (isQuota) {
-                                "Kuota harian database cloud habis. Mode offline terenkripsi aktif hingga kuota direset besok."
-                            } else {
-                                "Mode offline terenkripsi aktif (${err.localizedMessage ?: "cek koneksi"})."
+                            syncErrorMessage = when {
+                                isDbMissing ->
+                                    "Instance database Firebase belum dibuat. Buat ulang database di Firebase Console dengan ID yang sama agar aplikasi otomatis mengisi strukturnya."
+                                isQuota ->
+                                    "Kuota harian database cloud habis. Mode offline terenkripsi aktif hingga kuota direset besok."
+                                else ->
+                                    "Mode offline terenkripsi aktif (${err.localizedMessage ?: "cek koneksi"})."
                             },
-                            snackbarMessage = if (isQuota && !hasNotifiedQuotaLimit) {
-                                hasNotifiedQuotaLimit = true
-                                "Kuota harian cloud penuh; catatan tetap tersimpan aman secara lokal & .txt."
-                            } else it.snackbarMessage
+                            snackbarMessage = when {
+                                isDbMissing ->
+                                    "Database Firebase belum tersedia; mode lokal terenkripsi aktif sementara."
+                                isQuota && !hasNotifiedQuotaLimit -> {
+                                    hasNotifiedQuotaLimit = true
+                                    "Kuota harian cloud penuh; catatan tetap tersimpan aman secara lokal & .txt."
+                                }
+                                else -> it.snackbarMessage
+                            }
                         )
                     }
                 }
