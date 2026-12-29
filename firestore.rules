@@ -11,6 +11,35 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedEmail() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string;
+    }
+
+    function isSuperAdmin() {
+      return isVerifiedEmail() &&
+             request.auth.token.email.lower() == 'saputragadel@gmail.com';
+    }
+
+    function isValidEmailDocId(id) {
+      return id is string &&
+             id.size() >= 5 &&
+             id.size() <= 128 &&
+             id.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function isApprovedUser() {
+      return isVerifiedEmail() &&
+             isValidEmailDocId(request.auth.token.email.lower()) &&
+             exists(/databases/$(database)/documents/allowed_users/$(request.auth.token.email.lower())) &&
+             get(/databases/$(database)/documents/allowed_users/$(request.auth.token.email.lower())).data.status == 'APPROVED';
+    }
+
+    function hasAppAccess() {
+      return isSuperAdmin() || isApprovedUser();
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -28,6 +57,19 @@ service cloud.firestore {
     }
 
     // --- ENTITY VALIDATION BLUEPRINTS ---
+    function isValidAccessGrant(data, emailKey) {
+      return data.email is string &&
+             data.email == emailKey &&
+             isValidEmailDocId(data.email) &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.uid is string && data.uid.size() <= 128 &&
+             data.status is string && data.status in ['PENDING', 'APPROVED', 'REVOKED'] &&
+             data.note is string && data.note.size() <= 240 &&
+             data.grantedBy is string && data.grantedBy.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidVaultProfile(data, userId) {
       return data.userId is string &&
              data.userId == userId &&
@@ -74,13 +116,66 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
-    // --- USER VAULT PROFILE ---
+    // --- OWNER-CONTROLLED ACCESS ALLOWLIST & REQUESTS ---
+    match /allowed_users/{emailKey} {
+      // Only Super Admin or the verified owner of that exact email can read the grant document
+      allow get: if isValidEmailDocId(emailKey) && (
+        isSuperAdmin() ||
+        (isVerifiedEmail() && request.auth.token.email.lower() == emailKey)
+      );
+
+      // Only Super Admin (saputragadel@gmail.com) can list all access grants and requests
+      allow list: if isSuperAdmin();
+
+      // Create: either Super Admin pre-approves/revokes an account, or a user requests PENDING access for themselves
+      allow create: if isValidEmailDocId(emailKey) &&
+                       incoming().keys().hasAll([
+                         'email', 'displayName', 'uid', 'status',
+                         'note', 'grantedBy', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'email', 'displayName', 'uid', 'status',
+                         'note', 'grantedBy', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAccessGrant(incoming(), emailKey) && (
+                         // Action 1: Super Admin grants or revokes access directly
+                         (isSuperAdmin() &&
+                          incoming().status in ['APPROVED', 'REVOKED'] &&
+                          incoming().grantedBy == 'saputragadel@gmail.com') ||
+                         // Action 2: Verified Google user submits their own PENDING request
+                         (isVerifiedEmail() &&
+                          request.auth.token.email.lower() == emailKey &&
+                          emailKey != 'saputragadel@gmail.com' &&
+                          incoming().uid == request.auth.uid &&
+                          incoming().status == 'PENDING' &&
+                          incoming().grantedBy == '')
+                       );
+
+      // Update: ONLY Super Admin (saputragadel@gmail.com) can approve, revoke, or edit notes
+      allow update: if isValidEmailDocId(emailKey) &&
+                       isSuperAdmin() &&
+                       isValidAccessGrant(incoming(), emailKey) &&
+                       incoming().email == existing().email &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().status in ['APPROVED', 'REVOKED'] &&
+                       incoming().grantedBy == 'saputragadel@gmail.com' &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'uid', 'status', 'note', 'grantedBy', 'updatedAt'
+                       ]);
+
+      // Delete: ONLY Super Admin can delete an allowlist/request entry
+      allow delete: if isValidEmailDocId(emailKey) &&
+                       isSuperAdmin() &&
+                       emailKey != 'saputragadel@gmail.com';
+    }
+
+    // --- USER VAULT PROFILE (GATED BY OWNER OR ADMIN APPROVAL) ---
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
+      allow get: if isValidId(userId) && isOwner(userId) && hasAppAccess();
       allow list: if false;
 
-      allow create: if isOwner(userId) &&
-                       isValidId(userId) &&
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
                        incoming().keys().hasAll([
                          'userId', 'displayName', 'vaultSalt', 'keyCheckToken',
                          'encryptionVersion', 'createdAt', 'updatedAt'
@@ -89,10 +184,11 @@ service cloud.firestore {
                          'userId', 'displayName', 'vaultSalt', 'keyCheckToken',
                          'encryptionVersion', 'createdAt', 'updatedAt'
                        ]) &&
-                       isValidVaultProfile(incoming(), userId);
+                       isValidVaultProfile(incoming(), userId) &&
+                       hasAppAccess();
 
-      allow update: if isOwner(userId) &&
-                       isValidId(userId) &&
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
                        isValidVaultProfile(incoming(), userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt && (
@@ -100,17 +196,18 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'displayName', 'vaultSalt', 'keyCheckToken', 'encryptionVersion', 'updatedAt'
                          ])
-                       );
+                       ) &&
+                       hasAppAccess();
 
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isValidId(userId) && isOwner(userId) && hasAppAccess();
 
       // --- ENCRYPTED FOLDERS SUBCOLLECTION ---
       match /folders/{folderId} {
-        allow get: if isOwner(userId) && isValidId(folderId);
+        allow get: if isValidId(folderId) && isOwner(userId) && hasAppAccess();
         allow list: if isOwner(userId);
 
-        allow create: if isOwner(userId) &&
-                         isValidId(folderId) &&
+        allow create: if isValidId(folderId) &&
+                         isOwner(userId) &&
                          incoming().keys().hasAll([
                            'userId', 'encryptedName', 'iv', 'colorIndex',
                            'sortOrder', 'createdAt', 'updatedAt'
@@ -119,10 +216,11 @@ service cloud.firestore {
                            'userId', 'encryptedName', 'iv', 'colorIndex',
                            'sortOrder', 'createdAt', 'updatedAt'
                          ]) &&
-                         isValidFolder(incoming(), userId);
+                         isValidFolder(incoming(), userId) &&
+                         hasAppAccess();
 
-        allow update: if isOwner(userId) &&
-                         isValidId(folderId) &&
+        allow update: if isValidId(folderId) &&
+                         isOwner(userId) &&
                          isValidFolder(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt && (
@@ -130,18 +228,19 @@ service cloud.firestore {
                            incoming().diff(existing()).affectedKeys().hasOnly([
                              'encryptedName', 'iv', 'colorIndex', 'sortOrder', 'updatedAt'
                            ])
-                         );
+                         ) &&
+                         hasAppAccess();
 
-        allow delete: if isOwner(userId) && isValidId(folderId);
+        allow delete: if isValidId(folderId) && isOwner(userId) && hasAppAccess();
       }
 
       // --- ENCRYPTED NOTES SUBCOLLECTION ---
       match /notes/{noteId} {
-        allow get: if isOwner(userId) && isValidId(noteId);
+        allow get: if isValidId(noteId) && isOwner(userId) && hasAppAccess();
         allow list: if isOwner(userId);
 
-        allow create: if isOwner(userId) &&
-                         isValidId(noteId) &&
+        allow create: if isValidId(noteId) &&
+                         isOwner(userId) &&
                          incoming().keys().hasAll([
                            'userId', 'encryptedPayload', 'iv', 'encryptionVersion',
                            'noteType', 'folderId', 'colorIndex', 'pinned', 'archived',
@@ -154,10 +253,11 @@ service cloud.firestore {
                            'trashed', 'hasAudio', 'hasImage', 'hasCanvas',
                            'reminderAtMillis', 'charCount', 'createdAt', 'updatedAt'
                          ]) &&
-                         isValidNote(incoming(), userId);
+                         isValidNote(incoming(), userId) &&
+                         hasAppAccess();
 
-        allow update: if isOwner(userId) &&
-                         isValidId(noteId) &&
+        allow update: if isValidId(noteId) &&
+                         isOwner(userId) &&
                          isValidNote(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt && (
@@ -173,9 +273,10 @@ service cloud.firestore {
                              'folderId', 'colorIndex', 'pinned', 'archived', 'trashed',
                              'reminderAtMillis', 'updatedAt'
                            ])
-                         );
+                         ) &&
+                         hasAppAccess();
 
-        allow delete: if isOwner(userId) && isValidId(noteId);
+        allow delete: if isValidId(noteId) && isOwner(userId) && hasAppAccess();
       }
     }
   }

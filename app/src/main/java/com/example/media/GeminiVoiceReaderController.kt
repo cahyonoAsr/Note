@@ -39,17 +39,17 @@ class GeminiVoiceReaderController(context: Context) {
         private const val CHUNK_LIMIT = 2800
 
         fun languageLabelToLocale(label: String): Locale = when (label.trim().lowercase(Locale.ROOT)) {
-            "indonesia", "indonesian" -> Locale("id", "ID")
+            "indonesia", "indonesian" -> Locale.forLanguageTag("id-ID")
             "inggris", "english" -> Locale.US
-            "arab", "arabic" -> Locale("ar")
+            "arab", "arabic" -> Locale.forLanguageTag("ar")
             "jepang", "japanese" -> Locale.JAPAN
             "korea", "korean" -> Locale.KOREA
             "mandarin", "chinese" -> Locale.SIMPLIFIED_CHINESE
             "prancis", "french" -> Locale.FRANCE
             "jerman", "german" -> Locale.GERMANY
-            "spanyol", "spanish" -> Locale("es", "ES")
-            "melayu", "malay" -> Locale("ms", "MY")
-            else -> Locale("id", "ID")
+            "spanyol", "spanish" -> Locale.forLanguageTag("es-ES")
+            "melayu", "malay" -> Locale.forLanguageTag("ms-MY")
+            else -> Locale.forLanguageTag("id-ID")
         }
     }
 
@@ -75,7 +75,7 @@ class GeminiVoiceReaderController(context: Context) {
                 isInitializingTts = false
                 if (status == TextToSpeech.SUCCESS) {
                     val engine = tts
-                    engine?.setLanguage(Locale("id", "ID"))
+                    engine?.setLanguage(Locale.forLanguageTag("id-ID"))
                     engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             _state.update { it.copy(isSpeaking = true, errorMessage = null) }

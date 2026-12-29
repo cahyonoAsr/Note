@@ -1,5 +1,57 @@
 {
   "entities": {
+    "AccessGrant": {
+      "title": "AccessGrant",
+      "description": "Owner-controlled Google account access allowlist and access request entry managed exclusively by saputragadel@gmail.com.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Normalized lowercase Google account email matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name captured on request or entered by admin."
+        },
+        "uid": {
+          "type": "string",
+          "description": "Requester Firebase Auth UID if submitted by user, or empty string if pre-approved by admin."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REVOKED"],
+          "description": "Current access authorization state."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional note from requester or admin label."
+        },
+        "grantedBy": {
+          "type": "string",
+          "description": "Admin email (saputragadel@gmail.com) who approved/revoked access, or empty string while pending."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "email",
+        "displayName",
+        "uid",
+        "status",
+        "note",
+        "grantedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "VaultProfile": {
       "title": "VaultProfile",
       "description": "User E2EE vault metadata and salt for cross-device encrypted synchronization.",
@@ -191,11 +243,17 @@
     }
   },
   "firestore": {
+    "/allowed_users/{emailKey}": {
+      "schema": {
+        "$ref": "#/entities/AccessGrant"
+      },
+      "description": "Owner-controlled allowlist and access requests keyed by normalized lowercase Google email."
+    },
     "/users/{userId}": {
       "schema": {
         "$ref": "#/entities/VaultProfile"
       },
-      "description": "Per-user E2EE vault metadata document."
+      "description": "Per-user E2EE vault metadata document (accessible only to owner or admin-approved Google accounts)."
     },
     "/users/{userId}/folders/{folderId}": {
       "schema": {

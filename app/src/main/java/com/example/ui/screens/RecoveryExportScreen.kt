@@ -63,7 +63,7 @@ fun RecoveryExportScreen(
     onExportAll: (ExportFormat) -> Unit
 ) {
     BackHandler(onBack = onBack)
-    val dateFmt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("id", "ID"))
+    val dateFmt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.forLanguageTag("id-ID"))
 
     Scaffold(
         topBar = {

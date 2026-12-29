@@ -85,11 +85,16 @@ import com.example.data.ai.NotaAiService
 import com.example.data.export.NoteExportManager
 import com.example.data.local.ExternalTxtStorageManager
 import com.example.data.local.NotaVaultDatabase
+import com.example.data.remote.AccessControlRepository
+import com.example.data.remote.AccessGrantStatus
 import com.example.data.remote.NotaVaultRepository
+import com.example.data.remote.UserAccessState
 import com.example.security.VaultPreferences
 import com.example.security.configureAppCheck
+import com.example.ui.auth.AccessGateScreen
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOutVault
+import com.example.ui.screens.AdminAccessScreen
 import com.example.ui.screens.CanvasEditorScreen
 import com.example.ui.screens.FrostCoverOverlay
 import com.example.ui.screens.FrostCoverTheme
@@ -259,8 +264,8 @@ private fun NotaVaultAppRoot(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val preferences = remember(context) { VaultPreferences(context.applicationContext) }
-    val offlineLocalSession by preferences.observeOfflineLocalSession()
-        .collectAsStateWithLifecycle(initialValue = false)
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val accessRepo = remember(context) { runCatching { AccessControlRepository(context.applicationContext) }.getOrNull() }
 
     val firebaseAuth = remember { runCatching { Firebase.auth }.getOrNull() }
     var currentUser by remember { mutableStateOf(firebaseAuth?.currentUser) }
@@ -277,70 +282,121 @@ private fun NotaVaultAppRoot(
         }
     }
 
-    val activeProfile: VaultUserProfile? = when {
-        currentUser != null -> {
-            val u = currentUser!!
-            VaultUserProfile(
-                uid = u.uid,
-                displayName = u.displayName ?: u.email ?: "Pengguna CatatanAI",
-                email = u.email.orEmpty(),
-                photoUrl = u.photoUrl?.toString(),
-                isCloudSignedIn = true
-            )
+    val signedInUser = currentUser
+    if (signedInUser == null) {
+        NotaVaultTheme {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                AuthScreen(
+                    onAuthSuccess = {
+                        currentUser = firebaseAuth?.currentUser
+                        scope.launch { preferences.setOfflineLocalSession(false) }
+                    }
+                )
+            }
         }
-        offlineLocalSession -> {
-            VaultUserProfile(
-                uid = NotaVaultRepository.LOCAL_OFFLINE_USER_ID,
-                displayName = "Brankas Offline",
-                email = "Semua Perangkat • AI Offline",
-                photoUrl = null,
-                isCloudSignedIn = false
-            )
-        }
-        else -> null
+        return
     }
 
-    AnimatedContent(
-        targetState = activeProfile,
-        contentKey = { it?.let { "${it.uid}_${it.isCloudSignedIn}" } ?: "auth" },
-        transitionSpec = {
-            (fadeIn(tween(240, easing = LinearOutSlowInEasing)) +
-                scaleIn(initialScale = 0.98f, animationSpec = tween(240)))
-                .togetherWith(fadeOut(tween(180)))
-                .using(SizeTransform(clip = false))
-        },
-        label = "auth_session_transition"
-    ) { profileState ->
-        if (profileState == null) {
+    key(signedInUser.uid) {
+        var retryKey by remember { mutableIntStateOf(0) }
+        var isSubmittingRequest by remember { mutableStateOf(false) }
+        var requestFeedback by remember { mutableStateOf<String?>(null) }
+
+        val userEmail = signedInUser.email.orEmpty()
+        val userDisplayName = signedInUser.displayName ?: userEmail.ifBlank { "Pengguna CatatanAI" }
+
+        val accessFlow = remember(signedInUser.uid, userEmail, retryKey, accessRepo) {
+            when {
+                AccessControlRepository.isOwnerAdmin(userEmail) ->
+                    kotlinx.coroutines.flow.flowOf<UserAccessState>(
+                        UserAccessState.Granted(
+                            isOwnerAdmin = true,
+                            email = AccessControlRepository.normalizeEmail(userEmail)
+                        )
+                    )
+                accessRepo == null ->
+                    kotlinx.coroutines.flow.flowOf<UserAccessState>(
+                        UserAccessState.Error(
+                            email = userEmail,
+                            message = "Layanan verifikasi Firebase belum tersedia pada build ini."
+                        )
+                    )
+                else -> accessRepo.observeMyAccessState(userEmail)
+            }
+        }
+        val accessState by accessFlow.collectAsStateWithLifecycle(initialValue = UserAccessState.Checking)
+
+        val grantedState = accessState as? UserAccessState.Granted
+        if (grantedState == null) {
             NotaVaultTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    AuthScreen(
-                        onAuthSuccess = {
-                            currentUser = firebaseAuth?.currentUser
-                            scope.launch { preferences.setOfflineLocalSession(false) }
+                    AccessGateScreen(
+                        accessState = accessState,
+                        userEmail = userEmail,
+                        userDisplayName = userDisplayName,
+                        isSubmittingRequest = isSubmittingRequest,
+                        requestFeedback = requestFeedback,
+                        onRequestAccess = { note ->
+                            val repo = accessRepo ?: return@AccessGateScreen
+                            isSubmittingRequest = true
+                            requestFeedback = null
+                            scope.launch {
+                                val res = repo.requestAccess(
+                                    rawEmail = userEmail,
+                                    displayName = userDisplayName,
+                                    uid = signedInUser.uid,
+                                    note = note
+                                )
+                                isSubmittingRequest = false
+                                res.onSuccess {
+                                    requestFeedback = "Permintaan izin terkirim ke ${AccessControlRepository.OWNER_ADMIN_EMAIL}."
+                                }.onFailure { err ->
+                                    requestFeedback = err.localizedMessage ?: "Gagal mengirim permintaan izin."
+                                }
+                            }
                         },
-                        onContinueOffline = {
-                            scope.launch { preferences.setOfflineLocalSession(true) }
+                        onRetryCheck = {
+                            requestFeedback = null
+                            retryKey++
+                        },
+                        onSignOut = {
+                            NotaVaultRepository.clearAllStaticCaches()
+                            signOutVault(
+                                credentialManager = credentialManager,
+                                scope = scope,
+                                onSignOutComplete = { currentUser = null }
+                            )
                         }
                     )
                 }
             }
         } else {
-            key("${profileState.uid}_${profileState.isCloudSignedIn}") {
-                NotaVaultSessionHost(
-                    profile = profileState,
-                    activityTracker = activityTracker,
-                    onSwitchToAuthScreen = {
-                        scope.launch { preferences.setOfflineLocalSession(false) }
-                        currentUser = firebaseAuth?.currentUser
-                    },
-                    onSignedOut = {
-                        NotaVaultRepository.clearAllStaticCaches()
-                        scope.launch { preferences.setOfflineLocalSession(false) }
-                        currentUser = null
-                    }
-                )
-            }
+            val profile = VaultUserProfile(
+                uid = signedInUser.uid,
+                displayName = userDisplayName,
+                email = userEmail,
+                photoUrl = signedInUser.photoUrl?.toString(),
+                isCloudSignedIn = true
+            )
+            NotaVaultSessionHost(
+                profile = profile,
+                isOwnerAdmin = grantedState.isOwnerAdmin,
+                accessRepo = accessRepo,
+                activityTracker = activityTracker,
+                onSwitchToAuthScreen = {
+                    NotaVaultRepository.clearAllStaticCaches()
+                    signOutVault(
+                        credentialManager = credentialManager,
+                        scope = scope,
+                        onSignOutComplete = { currentUser = null }
+                    )
+                },
+                onSignedOut = {
+                    NotaVaultRepository.clearAllStaticCaches()
+                    scope.launch { preferences.setOfflineLocalSession(false) }
+                    currentUser = null
+                }
+            )
         }
     }
 }
@@ -348,6 +404,8 @@ private fun NotaVaultAppRoot(
 @Composable
 private fun NotaVaultSessionHost(
     profile: VaultUserProfile,
+    isOwnerAdmin: Boolean,
+    accessRepo: AccessControlRepository?,
     activityTracker: UserActivityTracker,
     onSwitchToAuthScreen: () -> Unit,
     onSignedOut: () -> Unit
@@ -355,6 +413,21 @@ private fun NotaVaultSessionHost(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    val adminGrantsFlow = remember(isOwnerAdmin, accessRepo) {
+        if (isOwnerAdmin && accessRepo != null) {
+            accessRepo.observeAllGrants()
+        } else {
+            kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+    }
+    val adminGrants by adminGrantsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val pendingRequestsCount = remember(adminGrants) {
+        adminGrants.count { it.resolvedStatus() == AccessGrantStatus.PENDING }
+    }
+    val approvedUsersCount = remember(adminGrants) {
+        adminGrants.count { it.resolvedStatus() == AccessGrantStatus.APPROVED }
+    }
 
     val viewModel: NotaVaultViewModel = viewModel(
         key = "${profile.uid}_${profile.isCloudSignedIn}",
@@ -501,13 +574,19 @@ private fun NotaVaultSessionHost(
         }
     }
 
-    // Secondary non-editor screens (Settings, RecoveryExport, Canvas) use crisp horizontal slide
+    // Secondary non-editor screens (Settings, RecoveryExport, Canvas, AdminAccess) use crisp horizontal slide
     val secondaryOverlayScreen: ActiveScreen? = when (uiState.activeScreen) {
-        ActiveScreen.Canvas, ActiveScreen.Settings, ActiveScreen.RecoveryExport -> uiState.activeScreen
+        ActiveScreen.Canvas,
+        ActiveScreen.Settings,
+        ActiveScreen.RecoveryExport,
+        ActiveScreen.AdminAccess -> uiState.activeScreen
         else -> null
     }
     val secondaryOverlayProgress by animateFloatAsState(
-        targetValue = if (secondaryOverlayScreen == ActiveScreen.Settings || secondaryOverlayScreen == ActiveScreen.RecoveryExport) 1f else 0f,
+        targetValue = if (secondaryOverlayScreen == ActiveScreen.Settings ||
+            secondaryOverlayScreen == ActiveScreen.RecoveryExport ||
+            secondaryOverlayScreen == ActiveScreen.AdminAccess
+        ) 1f else 0f,
         animationSpec = tween(durationMillis = 230, easing = smoothDecelEasing),
         label = "home_parallax_progress"
     )
@@ -517,6 +596,7 @@ private fun NotaVaultSessionHost(
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     val isUserActivelyBusy = isImeVisible ||
         uiState.activeScreen == ActiveScreen.Settings ||
+        uiState.activeScreen == ActiveScreen.AdminAccess ||
         uiState.isSmartSearching ||
         uiState.isReaderThinking ||
         uiState.isDownloadingLangPack ||
@@ -657,7 +737,8 @@ private fun NotaVaultSessionHost(
                 // Scrim for non-editor secondary overlays
                 if (secondaryOverlayProgress > 0.005f ||
                     secondaryOverlayScreen == ActiveScreen.Settings ||
-                    secondaryOverlayScreen == ActiveScreen.RecoveryExport
+                    secondaryOverlayScreen == ActiveScreen.RecoveryExport ||
+                    secondaryOverlayScreen == ActiveScreen.AdminAccess
                 ) {
                     Box(
                         modifier = Modifier
@@ -908,8 +989,38 @@ private fun NotaVaultSessionHost(
                                             } else {
                                                 onSwitchToAuthScreen()
                                             }
+                                        },
+                                        isOwnerAdmin = isOwnerAdmin,
+                                        pendingAccessRequestsCount = pendingRequestsCount,
+                                        approvedUsersCount = approvedUsersCount,
+                                        onOpenAdminAccess = {
+                                            if (isOwnerAdmin) {
+                                                viewModel.openScreen(ActiveScreen.AdminAccess)
+                                            }
                                         }
                                     )
+                                }
+
+                                ActiveScreen.AdminAccess -> {
+                                    if (isOwnerAdmin && accessRepo != null) {
+                                        AdminAccessScreen(
+                                            grants = adminGrants,
+                                            onBack = { viewModel.openScreen(ActiveScreen.Settings) },
+                                            onGrantOrUpdate = { email, status, name, note ->
+                                                accessRepo.setUserAccessStatus(
+                                                    targetRawEmail = email,
+                                                    status = status,
+                                                    displayName = name,
+                                                    note = note
+                                                )
+                                            },
+                                            onDeleteGrant = { email ->
+                                                accessRepo.deleteGrant(email)
+                                            }
+                                        )
+                                    } else {
+                                        viewModel.navigateBackToHome()
+                                    }
                                 }
 
                                 ActiveScreen.Home, ActiveScreen.Editor -> Unit

@@ -108,7 +108,11 @@ fun SettingsScreen(
     onTogglePrivacyScreenLock: (Boolean) -> Unit,
     onSetTtsSpeechRate: (Float) -> Unit,
     onConnectGoogleAccount: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    isOwnerAdmin: Boolean = false,
+    pendingAccessRequestsCount: Int = 0,
+    approvedUsersCount: Int = 0,
+    onOpenAdminAccess: () -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -203,6 +207,69 @@ fun SettingsScreen(
                             Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Hubungkan Google untuk Cloud Sync")
+                        }
+                    }
+                }
+            }
+
+            // Owner-Only Admin Access Control Card (visible exclusively to saputragadel@gmail.com)
+            if (isOwnerAdmin) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Kontrol Izin Akses (Admin Utama)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "$approvedUsersCount akun diizinkan • $pendingAccessRequestsCount permintaan menunggu",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (pendingAccessRequestsCount > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = MaterialTheme.colorScheme.error
+                                ) {
+                                    Text(
+                                        text = "$pendingAccessRequestsCount Baru",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onError,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = onOpenAdminAccess,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("open_admin_access_button")
+                        ) {
+                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Kelola Akun Google yang Diizinkan", fontWeight = FontWeight.Bold)
                         }
                     }
                 }

@@ -50,6 +50,7 @@ sealed interface ActiveScreen {
     data object Canvas : ActiveScreen
     data object RecoveryExport : ActiveScreen
     data object Settings : ActiveScreen
+    data object AdminAccess : ActiveScreen
 }
 
 sealed interface AiTaskState {
