@@ -78,6 +78,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -89,6 +90,8 @@ import com.example.data.remote.AccessControlRepository
 import com.example.data.remote.AccessGrantStatus
 import com.example.data.remote.NotaVaultRepository
 import com.example.data.remote.UserAccessState
+import com.example.media.PendingSharedImages
+import com.example.media.SharedImageIntentHelper
 import com.example.security.VaultPreferences
 import com.example.security.configureAppCheck
 import com.example.ui.auth.AccessGateScreen
@@ -203,8 +206,41 @@ class UserActivityTracker {
 class MainActivity : ComponentActivity() {
     val activityTracker = UserActivityTracker()
 
+    private val _pendingSharedImages = MutableStateFlow<PendingSharedImages?>(null)
+    val pendingSharedImages: StateFlow<PendingSharedImages?> = _pendingSharedImages.asStateFlow()
+
+    private val _sharedImportError = MutableStateFlow<String?>(null)
+    val sharedImportError: StateFlow<String?> = _sharedImportError.asStateFlow()
+
     fun resetInteractionTimer() {
         activityTracker.markActive()
+    }
+
+    fun consumePendingSharedImages(requestId: String) {
+        if (_pendingSharedImages.value?.requestId == requestId) {
+            _pendingSharedImages.value = null
+        }
+    }
+
+    fun consumeSharedImportError() {
+        _sharedImportError.value = null
+    }
+
+    private fun handleIncomingShareIntent(incomingIntent: Intent?) {
+        val shareData = SharedImageIntentHelper.extractSharedImageIntent(incomingIntent) ?: return
+        // Clear share action immediately so configuration changes or relaunches never duplicate the note
+        incomingIntent?.action = Intent.ACTION_MAIN
+        incomingIntent?.removeExtra(Intent.EXTRA_STREAM)
+        incomingIntent?.clipData = null
+        lifecycleScope.launch {
+            SharedImageIntentHelper.importSharedImages(this@MainActivity, shareData)
+                .onSuccess { imported ->
+                    _pendingSharedImages.value = imported
+                }
+                .onFailure { err ->
+                    _sharedImportError.value = err.localizedMessage ?: "Gagal menyalin gambar yang dibagikan."
+                }
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
@@ -242,24 +278,44 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        activityTracker.markActive()
+        handleIncomingShareIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         // STEP 1: Configure Firebase App Check with launch intent before UI, ViewModels, or Firebase operations
         configureAppCheck(this, intent)
 
-        // STEP 2: Enable Edge-to-Edge layout
+        // STEP 2: Immediately copy any shared image(s) while temporary URI read permission is active
+        handleIncomingShareIntent(intent)
+
+        // STEP 3: Enable Edge-to-Edge layout
         enableEdgeToEdge()
 
         setContent {
-            NotaVaultAppRoot(activityTracker = activityTracker)
+            NotaVaultAppRoot(
+                activityTracker = activityTracker,
+                pendingSharedImagesFlow = pendingSharedImages,
+                sharedImportErrorFlow = sharedImportError,
+                onConsumePendingSharedImages = ::consumePendingSharedImages,
+                onConsumeSharedImportError = ::consumeSharedImportError
+            )
         }
     }
 }
 
 @Composable
 private fun NotaVaultAppRoot(
-    activityTracker: UserActivityTracker
+    activityTracker: UserActivityTracker,
+    pendingSharedImagesFlow: StateFlow<PendingSharedImages?>,
+    sharedImportErrorFlow: StateFlow<String?>,
+    onConsumePendingSharedImages: (String) -> Unit,
+    onConsumeSharedImportError: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -383,6 +439,10 @@ private fun NotaVaultAppRoot(
                 isOwnerAdmin = grantedState.isOwnerAdmin,
                 accessRepo = accessRepo,
                 activityTracker = activityTracker,
+                pendingSharedImagesFlow = pendingSharedImagesFlow,
+                sharedImportErrorFlow = sharedImportErrorFlow,
+                onConsumePendingSharedImages = onConsumePendingSharedImages,
+                onConsumeSharedImportError = onConsumeSharedImportError,
                 onSwitchToAuthScreen = {
                     NotaVaultRepository.clearAllStaticCaches()
                     signOutVault(
@@ -407,6 +467,10 @@ private fun NotaVaultSessionHost(
     isOwnerAdmin: Boolean,
     accessRepo: AccessControlRepository?,
     activityTracker: UserActivityTracker,
+    pendingSharedImagesFlow: StateFlow<PendingSharedImages?>,
+    sharedImportErrorFlow: StateFlow<String?>,
+    onConsumePendingSharedImages: (String) -> Unit,
+    onConsumeSharedImportError: () -> Unit,
     onSwitchToAuthScreen: () -> Unit,
     onSignedOut: () -> Unit
 ) {
@@ -618,6 +682,23 @@ private fun NotaVaultSessionHost(
 
     var isFrostCoverVisible by remember { mutableStateOf(false) }
     var frostRevealFraction by remember { mutableFloatStateOf(0f) }
+
+    val pendingSharedImages by pendingSharedImagesFlow.collectAsStateWithLifecycle()
+    val sharedImportError by sharedImportErrorFlow.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingSharedImages?.requestId) {
+        val payload = pendingSharedImages ?: return@LaunchedEffect
+        isFrostCoverVisible = false
+        activityTracker.markActive()
+        viewModel.createNoteFromSharedImages(payload)
+        onConsumePendingSharedImages(payload.requestId)
+    }
+
+    LaunchedEffect(sharedImportError) {
+        val errorMsg = sharedImportError ?: return@LaunchedEffect
+        viewModel.showMessage(errorMsg)
+        onConsumeSharedImportError()
+    }
 
     // Any typing, search query update, screen change, or setting adjustment marks user as active immediately
     LaunchedEffect(

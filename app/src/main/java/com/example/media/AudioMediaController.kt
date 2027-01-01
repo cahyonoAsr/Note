@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 
 /**
  * Manages real Android microphone recording (MediaRecorder -> AAC .m4a),
@@ -212,25 +214,84 @@ object SharedMediaStorageHelper {
  */
 object ImageAssetHelper {
 
-    suspend fun importImageFromUri(context: Context, uri: Uri): Result<Triple<String, Bitmap, String>> =
+    private const val MAX_RAW_IMAGE_BYTES = 32 * 1024 * 1024 // 32 MB safety guard
+
+    suspend fun importImageFromUri(
+        context: Context,
+        uri: Uri,
+        mirrorToSharedDocuments: Boolean = true
+    ): Result<Triple<String, Bitmap, String>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val input = context.contentResolver.openInputStream(uri)
-                    ?: error("Tidak dapat membuka gambar yang dipilih.")
-                val originalBytes = input.use { it.readBytes() }
-                val decoded = decodeSampledBitmap(originalBytes, maxDim = 1440)
-                    ?: error("Format gambar tidak didukung.")
+                val decoded = decodeUriToBitmap(context, uri, maxDim = 1440)
+                    ?: error("Format gambar tidak didukung atau tidak dapat dibaca.")
+
+                val uniqueSuffix = UUID.randomUUID().toString().replace("-", "").take(6)
+                val fileName = "NotaVault_Gambar_${System.currentTimeMillis()}_$uniqueSuffix.jpg"
+                val jpegBytesOut = ByteArrayOutputStream()
+                decoded.compress(Bitmap.CompressFormat.JPEG, 88, jpegBytesOut)
+                val jpegBytes = jpegBytesOut.toByteArray()
 
                 val dir = File(context.filesDir, "images").apply { mkdirs() }
-                val destFile = File(dir, "img_${System.currentTimeMillis()}.jpg")
+                val destFile = File(dir, fileName)
                 FileOutputStream(destFile).use { out ->
-                    decoded.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                    out.write(jpegBytes)
+                }
+
+                if (mirrorToSharedDocuments) {
+                    SharedMediaStorageHelper.mirrorFileToInternalDocuments(
+                        context = context,
+                        sourceBytes = jpegBytes,
+                        fileName = fileName,
+                        subFolder = "Gambar",
+                        mimeType = "image/jpeg"
+                    )
                 }
 
                 val thumbBase64 = createCompactThumbnailBase64(decoded)
                 Triple(destFile.absolutePath, decoded, thumbBase64)
             }
         }
+
+    private fun decodeUriToBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val viaDecoder = runCatching {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > maxDim || h > maxDim) {
+                        val scale = minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
+                        decoder.setTargetSize(
+                            (w * scale).toInt().coerceAtLeast(1),
+                            (h * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            }.getOrNull()
+            if (viaDecoder != null) return viaDecoder
+        }
+
+        val input = context.contentResolver.openInputStream(uri)
+            ?: error("Tidak dapat membuka gambar yang dipilih.")
+        val originalBytes = input.use { stream ->
+            val buffer = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = stream.read(chunk)
+                if (read <= 0) break
+                total += read
+                if (total > MAX_RAW_IMAGE_BYTES) {
+                    error("Ukuran gambar terlalu besar (maks 32 MB).")
+                }
+                buffer.write(chunk, 0, read)
+            }
+            buffer.toByteArray()
+        }
+        return decodeSampledBitmap(originalBytes, maxDim = maxDim)
+    }
 
     suspend fun saveBitmapAsPng(context: Context, bitmap: Bitmap, prefix: String = "Kanvas"): Result<Pair<String, String>> =
         withContext(Dispatchers.IO) {

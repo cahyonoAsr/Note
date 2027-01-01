@@ -17,6 +17,7 @@ import com.example.data.model.NoteType
 import com.example.data.model.RecoveryReport
 import com.example.data.model.SyncState
 import com.example.data.remote.NotaVaultRepository
+import com.example.media.PendingSharedImages
 import com.example.security.VaultPreferences
 import com.example.security.VaultSettings
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -761,8 +762,7 @@ class NotaVaultViewModel(
             _uiState.update { state ->
                 state.copy(
                     syncState = if (shouldCloudSync && saved.syncedToCloud) SyncState.SYNCED else SyncState.OFFLINE_LOCAL,
-                    storedTxtCount = txtCount,
-                    snackbarMessage = null
+                    storedTxtCount = txtCount
                 )
             }
         }.onFailure { err ->
@@ -778,7 +778,7 @@ class NotaVaultViewModel(
                     snackbarMessage = if (isQuota && !hasNotifiedQuotaLimit) {
                         hasNotifiedQuotaLimit = true
                         "Kuota harian cloud penuh; catatan disimpan terenkripsi lokal & .txt."
-                    } else null
+                    } else state.snackbarMessage
                 )
             }
         }
@@ -1304,17 +1304,112 @@ class NotaVaultViewModel(
         }
     }
 
-    fun attachImageAndRunOcr(localPath: String, bitmap: Bitmap, thumbBase64: String) {
-        _uiState.update { state ->
-            val current = state.editingNote ?: return@update state
-            state.copy(
-                editingNote = current.copy(
-                    noteType = if (current.noteType == NoteType.TEXT) NoteType.IMAGE else current.noteType,
-                    imageLocalPath = localPath,
-                    imageThumbBase64 = thumbBase64
+    fun createNoteFromSharedImages(payload: PendingSharedImages) {
+        if (payload.images.isEmpty()) return
+
+        // Persist any previously open draft so no unsaved edits are lost when receiving a share
+        flushEditingNoteOnBackground()
+        aiJob?.cancel()
+        debouncedLocalTxtJob?.cancel()
+        debouncedFullSyncJob?.cancel()
+
+        val currentFolder = if (_uiState.value.selectedSection == NoteSection.FOLDER) {
+            _uiState.value.selectedFolderId.orEmpty()
+        } else ""
+
+        val totalImages = payload.images.size
+        val now = System.currentTimeMillis()
+
+        // If user shared multiple images at once, save the preceding ones as separate notes first
+        if (totalImages > 1) {
+            val extraImages = payload.images.dropLast(1)
+            extraImages.forEachIndexed { idx, img ->
+                val extraTitle = if (payload.subject.isNotBlank()) {
+                    "${payload.subject} (${idx + 1})"
+                } else ""
+                val extraNote = NoteItem(
+                    id = "nv_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+                    title = extraTitle,
+                    content = payload.text,
+                    noteType = NoteType.IMAGE,
+                    folderId = currentFolder,
+                    imageLocalPath = img.localPath,
+                    imageThumbBase64 = img.thumbBase64,
+                    createdAtMillis = now + idx,
+                    updatedAtMillis = now + idx
                 )
+                instantSaveChannel.trySend(extraNote)
+                viewModelScope.launch(NonCancellable + Dispatchers.IO) {
+                    persistNoteInBackground(extraNote)
+                }
+            }
+        }
+
+        val primaryImage = payload.images.last()
+        val primaryTitle = if (totalImages > 1 && payload.subject.isNotBlank()) {
+            "${payload.subject} ($totalImages)"
+        } else {
+            payload.subject
+        }
+        val freshNote = NoteItem(
+            id = "nv_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+            title = primaryTitle,
+            content = payload.text,
+            noteType = NoteType.IMAGE,
+            folderId = currentFolder,
+            imageLocalPath = primaryImage.localPath,
+            imageThumbBase64 = primaryImage.thumbBase64,
+            createdAtMillis = now + totalImages,
+            updatedAtMillis = now + totalImages
+        )
+
+        openedNoteSnapshot = null
+        synchronized(sessionSortTimestamps) {
+            sessionSortTimestamps[freshNote.id] = freshNote.updatedAtMillis
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                activeScreen = ActiveScreen.Editor,
+                editingNote = freshNote,
+                aiTaskState = AiTaskState.Idle,
+                readerMessages = emptyList(),
+                snackbarMessage = if (totalImages == 1) {
+                    "Gambar tersalin & catatan baru dibuat."
+                } else {
+                    "$totalImages gambar tersalin ke $totalImages catatan baru."
+                }
             )
         }
+
+        // Persist immediately so the new image note is guaranteed saved even if user exits right away
+        instantSaveChannel.trySend(freshNote)
+        viewModelScope.launch(NonCancellable + Dispatchers.IO) {
+            persistNoteInBackground(freshNote)
+        }
+
+        // Run automatic OCR / document recognition on the newly shared image
+        runOcrForNote(noteId = freshNote.id, bitmap = primaryImage.bitmap, isSharedImport = true)
+    }
+
+    fun attachImageAndRunOcr(localPath: String, bitmap: Bitmap, thumbBase64: String) {
+        var targetNoteId: String? = null
+        _uiState.update { state ->
+            val current = state.editingNote ?: return@update state
+            val updated = current.copy(
+                noteType = if (current.noteType == NoteType.TEXT) NoteType.IMAGE else current.noteType,
+                imageLocalPath = localPath,
+                imageThumbBase64 = thumbBase64
+            )
+            targetNoteId = updated.id
+            state.copy(editingNote = updated)
+        }
+        val noteId = targetNoteId ?: return
+        saveEditingNoteInPlace()
+        runOcrForNote(noteId = noteId, bitmap = bitmap, isSharedImport = false)
+    }
+
+    private fun runOcrForNote(noteId: String, bitmap: Bitmap, isSharedImport: Boolean) {
         val offlineOnly = settings.value.offlineAiOnly
         aiJob?.cancel()
         aiJob = viewModelScope.launch {
@@ -1335,8 +1430,13 @@ class NotaVaultViewModel(
                         append("Kata kunci: ${scan.keywords.joinToString(", ")}")
                     }
                 }.trim()
+                var updatedActive = false
                 _uiState.update { state ->
-                    val current = state.editingNote ?: return@update state
+                    val current = state.editingNote
+                    if (current == null || current.id != noteId) {
+                        return@update state.copy(aiTaskState = AiTaskState.Idle)
+                    }
+                    updatedActive = true
                     state.copy(
                         aiTaskState = AiTaskState.Idle,
                         editingNote = current.copy(
@@ -1346,17 +1446,25 @@ class NotaVaultViewModel(
                         snackbarMessage = "Scan OCR selesai (${scan.engineLabel})."
                     )
                 }
-                saveEditingNoteInPlace()
+                if (updatedActive) {
+                    saveEditingNoteInPlace()
+                }
             } catch (e: TimeoutCancellationException) {
                 _uiState.update {
-                    it.copy(aiTaskState = AiTaskState.Error("Pemindaian gambar melebihi batas waktu."))
+                    it.copy(
+                        aiTaskState = if (isSharedImport) AiTaskState.Idle
+                        else AiTaskState.Error("Pemindaian gambar melebihi batas waktu.")
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image OCR failed", e)
                 _uiState.update {
-                    it.copy(aiTaskState = AiTaskState.Error(e.localizedMessage ?: "Gagal memindai gambar."))
+                    it.copy(
+                        aiTaskState = if (isSharedImport) AiTaskState.Idle
+                        else AiTaskState.Error(e.localizedMessage ?: "Gagal memindai gambar.")
+                    )
                 }
             }
         }
@@ -1604,6 +1712,11 @@ class NotaVaultViewModel(
     fun setTtsSpeechRate(rate: Float) = viewModelScope.launch { preferences.setTtsSpeechRate(rate) }
 
     fun getExternalTxtPath(): String = repository.getExternalTxtFolderPath()
+
+    fun showMessage(message: String) {
+        if (message.isBlank()) return
+        _uiState.update { it.copy(snackbarMessage = message) }
+    }
 
     fun dismissSnackbar() {
         _uiState.update { it.copy(snackbarMessage = null) }

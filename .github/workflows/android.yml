@@ -81,6 +81,12 @@ jobs:
             echo "debug_keystore_source=ephemeral-random" >> "$GITHUB_OUTPUT"
           fi
 
+          APP_VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          APP_VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          echo "version_name=${APP_VERSION_NAME:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${APP_VERSION_CODE:-0}" >> "$GITHUB_OUTPUT"
+          echo "Detected CatatanAI version: v${APP_VERSION_NAME} (versionCode ${APP_VERSION_CODE})"
+
           chmod +x ./gradlew
 
       - name: Run Unit & Robolectric Tests
@@ -94,7 +100,7 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_debug }}
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-debug-apk
+          name: CatatanAI-v${{ steps.prepare_env.outputs.version_name }}-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
@@ -158,28 +164,28 @@ jobs:
       - name: Upload R8 Release APK (arm64-v8a — HP Modern, Ukuran Terkecil)
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-release-r8-arm64-apk
+          name: CatatanAI-v${{ steps.prepare_env.outputs.version_name }}-release-r8-arm64-apk
           path: app/build/outputs/apk/release/*arm64-v8a*.apk
           if-no-files-found: error
 
       - name: Upload All R8 Release APKs (arm64-v8a & armeabi-v7a)
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-release-r8-all-apks
+          name: CatatanAI-v${{ steps.prepare_env.outputs.version_name }}-release-r8-all-apks
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
       - name: Upload R8 Release AAB
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-release-r8-aab
+          name: CatatanAI-v${{ steps.prepare_env.outputs.version_name }}-release-r8-aab
           path: app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
 
       - name: Upload R8 Mapping File
         uses: actions/upload-artifact@v7
         with:
-          name: CatatanAI-r8-mapping
+          name: CatatanAI-v${{ steps.prepare_env.outputs.version_name }}-r8-mapping
           path: app/build/outputs/mapping/release/mapping.txt
           if-no-files-found: error
 
@@ -190,7 +196,8 @@ jobs:
           AAB_SIZE=$(du -h app/build/outputs/bundle/release/*.aab 2>/dev/null | cut -f1 | head -n 1 || echo "N/A")
           GS_STATUS=$([ -s app/google-services.json ] && echo "Present (Google Sign-In & Cloud Sync enabled)" || echo "Missing (Offline Mode only)")
           {
-            echo "### CatatanAI Advanced R8 Release Build Summary"
+            echo "### CatatanAI v${{ steps.prepare_env.outputs.version_name }} (code ${{ steps.prepare_env.outputs.version_code }}) — Advanced R8 Release Summary"
+            echo "- **App Version**: \`v${{ steps.prepare_env.outputs.version_name }} (versionCode ${{ steps.prepare_env.outputs.version_code }})\`"
             echo "- **R8 Mode**: Full Mode + Optimized Resource Shrinking + Repackage Obfuscation + ABI Splits"
             echo "- **Google Services**: ${GS_STATUS}"
             echo "- **Signing Mode**: \`${{ steps.prepare_keystore.outputs.signing_mode }}\`"
