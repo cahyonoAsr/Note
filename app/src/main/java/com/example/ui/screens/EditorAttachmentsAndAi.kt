@@ -4,6 +4,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
@@ -44,10 +46,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -339,6 +344,18 @@ fun ImageAndOcrCard(
     onAppendOcrToBody: (String) -> Unit
 ) {
     if (!note.hasImage && note.ocrText.isBlank()) return
+    var showFullscreenPreview by remember(note.id, note.imageLocalPath, note.imageThumbBase64) {
+        mutableStateOf(false)
+    }
+
+    if (showFullscreenPreview && note.hasImage) {
+        FullscreenImagePreviewDialog(
+            title = note.title.ifBlank { "Lampiran Gambar" },
+            localPath = note.imageLocalPath,
+            thumbBase64 = note.imageThumbBase64,
+            onDismiss = { showFullscreenPreview = false }
+        )
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -347,28 +364,70 @@ fun ImageAndOcrCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (note.imageLocalPath.isNotBlank() && File(note.imageLocalPath).exists()) {
-                AsyncImage(
-                    model = File(note.imageLocalPath),
-                    contentDescription = "Lampiran gambar catatan",
-                    contentScale = ContentScale.Crop,
+            val hasLocalFile = note.imageLocalPath.isNotBlank() && File(note.imageLocalPath).exists()
+            val decodedFallback = remember(note.imageThumbBase64, hasLocalFile) {
+                if (!hasLocalFile && note.imageThumbBase64.isNotBlank()) {
+                    ImageAssetHelper.decodeThumbnailBase64(note.imageThumbBase64)
+                } else null
+            }
+
+            if (hasLocalFile || decodedFallback != null) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(210.dp)
-                )
-            } else if (note.imageThumbBase64.isNotBlank()) {
-                val bmp = remember(note.imageThumbBase64) {
-                    ImageAssetHelper.decodeThumbnailBase64(note.imageThumbBase64)
-                }
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Lampiran gambar terenkripsi",
-                        contentScale = ContentScale.Crop,
+                        .clickable(
+                            onClickLabel = "Buka pratinjau dan perbesar gambar",
+                            onClick = { showFullscreenPreview = true }
+                        )
+                        .testTag("note_image_preview_trigger")
+                ) {
+                    if (hasLocalFile) {
+                        AsyncImage(
+                            model = File(note.imageLocalPath),
+                            contentDescription = "Lampiran gambar catatan, ketuk untuk memperbesar",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(210.dp)
+                        )
+                    } else if (decodedFallback != null) {
+                        Image(
+                            bitmap = decodedFallback.asImageBitmap(),
+                            contentDescription = "Lampiran gambar terenkripsi, ketuk untuk memperbesar",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(210.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.Black.copy(alpha = 0.56f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(210.dp)
-                    )
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Perbesar",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
                 }
             }
 
@@ -417,6 +476,19 @@ fun CanvasPreviewCard(
     onOpenCanvas: () -> Unit
 ) {
     if (!note.hasCanvas) return
+    var showFullscreenCanvas by remember(note.id, note.canvasLocalPath, note.canvasThumbBase64) {
+        mutableStateOf(false)
+    }
+
+    if (showFullscreenCanvas) {
+        FullscreenImagePreviewDialog(
+            title = note.title.ifBlank { "Sketsa Kanvas" },
+            localPath = note.canvasLocalPath,
+            thumbBase64 = note.canvasThumbBase64,
+            onDismiss = { showFullscreenCanvas = false }
+        )
+    }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -424,28 +496,70 @@ fun CanvasPreviewCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (note.canvasLocalPath.isNotBlank() && File(note.canvasLocalPath).exists()) {
-                AsyncImage(
-                    model = File(note.canvasLocalPath),
-                    contentDescription = "Sketsa kanvas catatan",
-                    contentScale = ContentScale.Crop,
+            val hasLocalCanvas = note.canvasLocalPath.isNotBlank() && File(note.canvasLocalPath).exists()
+            val decodedCanvas = remember(note.canvasThumbBase64, hasLocalCanvas) {
+                if (!hasLocalCanvas && note.canvasThumbBase64.isNotBlank()) {
+                    ImageAssetHelper.decodeThumbnailBase64(note.canvasThumbBase64)
+                } else null
+            }
+
+            if (hasLocalCanvas || decodedCanvas != null) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(200.dp)
-                )
-            } else if (note.canvasThumbBase64.isNotBlank()) {
-                val bmp = remember(note.canvasThumbBase64) {
-                    ImageAssetHelper.decodeThumbnailBase64(note.canvasThumbBase64)
-                }
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Sketsa terenkripsi",
-                        contentScale = ContentScale.Crop,
+                        .clickable(
+                            onClickLabel = "Buka pratinjau dan perbesar sketsa",
+                            onClick = { showFullscreenCanvas = true }
+                        )
+                        .testTag("note_canvas_preview_trigger")
+                ) {
+                    if (hasLocalCanvas) {
+                        AsyncImage(
+                            model = File(note.canvasLocalPath),
+                            contentDescription = "Sketsa kanvas catatan, ketuk untuk memperbesar",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp)
+                        )
+                    } else if (decodedCanvas != null) {
+                        Image(
+                            bitmap = decodedCanvas.asImageBitmap(),
+                            contentDescription = "Sketsa terenkripsi, ketuk untuk memperbesar",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(200.dp)
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.Black.copy(alpha = 0.56f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(200.dp)
-                    )
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Perbesar",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                        }
+                    }
                 }
             }
             Row(
